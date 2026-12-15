@@ -2,6 +2,7 @@
 pub mod app_watcher;
 pub mod bt_audio;
 pub mod dsu;
+pub mod dsx_import;
 pub mod dsx_udp;
 pub mod imu;
 pub mod keyboard;

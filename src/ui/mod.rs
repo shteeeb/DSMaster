@@ -424,6 +424,8 @@ pub struct DsMasterView {
     /// Outcome of the last permission setup that did not fully succeed, shown on the
     /// first-run setup banner (Linux).
     setup_banner_note: Option<String>,
+    /// First run with DSX installed: its save folder, while the import offer is open.
+    dsx_import_offer: Option<std::path::PathBuf>,
     /// Captures the selected controller's microphone while the Audio page is visible.
     #[cfg(target_os = "linux")]
     mic_meter: Option<crate::engine::mic_meter::MicMeter>,
@@ -548,6 +550,10 @@ impl DsMasterView {
             last_update_phase: None,
             update_status_text: None,
             setup_banner_note: None,
+            dsx_import_offer: config_path()
+                .is_some_and(|p| !p.exists())
+                .then(crate::engine::dsx_import::find_savefile)
+                .flatten(),
             #[cfg(target_os = "linux")]
             mic_meter: None,
             config,
@@ -1896,58 +1902,115 @@ impl DsMasterView {
             ),
         };
 
-        Some(
-            div()
-                .px_4()
-                .py_3()
-                .rounded(px(10.0))
-                .bg(color(SURFACE))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(color(dot))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT))
-                                        .child("Finish setting up controller access"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(if dot == WARN {
-                                            WARN
-                                        } else {
-                                            TEXT_MUTED
-                                        }))
-                                        .child(detail),
-                                ),
-                        ),
-                )
-                .child(actions),
-        )
+        Some(Self::banner_frame(
+            dot,
+            "Finish setting up controller access",
+            detail,
+            actions,
+        ))
+    }
+
+    /// First-run offer to bring over the user's DSX profiles. Answering either way saves the
+    /// config, so it is only asked once.
+    fn render_dsx_import_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.dsx_import_offer.as_ref()?;
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("dsx-import-yes")
+                    .h(px(32.0))
+                    .px_3()
+                    .rounded(px(8.0))
+                    .bg(color(ACCENT_SOLID))
+                    .border_1()
+                    .border_color(color(ACCENT_SOLID))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(ACCENT_FG))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(color(ACCENT_SOLID_HOVER))
+                            .border_color(color(ACCENT_SOLID_HOVER))
+                    })
+                    .child("Import")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dsx_import_offer = None;
+                        this.import_profiles_from_dsx(cx);
+                    })),
+            )
+            .child(
+                subtle_button("dsx-import-no", "Not now").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.dsx_import_offer = None;
+                        this.commit_config(cx);
+                    },
+                )),
+            );
+        Some(Self::banner_frame(
+            ACCENT,
+            "Import your DSX profiles?",
+            "DSX is installed. Bring its profiles, lighting, triggers and game links into \
+             DSMaster."
+                .to_owned(),
+            actions,
+        ))
+    }
+
+    fn banner_frame(dot: u32, title: &'static str, detail: String, actions: Div) -> Div {
+        div()
+            .px_4()
+            .py_3()
+            .rounded(px(10.0))
+            .bg(color(SURFACE))
+            .border_1()
+            .border_color(color(BORDER_STRONG))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .bg(color(dot))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(TEXT))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color(if dot == WARN { WARN } else { TEXT_MUTED }))
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .child(actions)
     }
 
     fn sync_picker_hsv(&mut self) {
@@ -8204,6 +8267,9 @@ impl Render for DsMasterView {
             canvas_inner = canvas_inner.child(banner);
         }
         if let Some(banner) = self.render_setup_banner(cx) {
+            canvas_inner = canvas_inner.child(banner);
+        }
+        if let Some(banner) = self.render_dsx_import_banner(cx) {
             canvas_inner = canvas_inner.child(banner);
         }
 

@@ -192,6 +192,44 @@ impl DsMasterView {
         cx.notify();
     }
 
+    pub(super) fn import_profiles_from_dsx(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = crate::engine::dsx_import::find_savefile() else {
+            self.set_status_notice(
+                "DSX is not installed in any Steam library",
+                Some(NOTICE_ERROR_TTL),
+            );
+            cx.notify();
+            return;
+        };
+        let imported = crate::engine::dsx_import::import_profiles(&dir);
+        if imported.is_empty() {
+            self.set_status_notice("No DSX profiles found", Some(NOTICE_ERROR_TTL));
+            cx.notify();
+            return;
+        }
+        let count = imported.len();
+        // A fresh install only has the untouched starter profile: replace it and pick up
+        // where DSX left off.
+        let fresh = self.config.profiles == crate::engine::profiles_store::AppConfig::default().profiles;
+        if fresh {
+            self.config.profiles.clear();
+            self.config.active_profile = crate::engine::dsx_import::last_used_profile(&dir)
+                .filter(|n| imported.iter().any(|p| &p.name == n))
+                .unwrap_or_else(|| imported[0].name.clone());
+        }
+        for mut prof in imported {
+            prof.name = self.unique_profile_name(prof.name.trim());
+            // Keep only games no existing profile already claims.
+            prof.games
+                .retain(|g| !self.config.profiles.iter().any(|p| p.has_game(g)));
+            self.config.profiles.push(prof);
+        }
+        self.profile_view = None;
+        self.commit_config(cx);
+        self.set_status_notice(format!("Imported {count} DSX profile(s)"), Some(NOTICE_TTL));
+        cx.notify();
+    }
+
     fn unique_profile_name(&self, base: &str) -> String {
         let mut name = base.to_owned();
         let mut n = 2usize;
@@ -324,6 +362,14 @@ impl DsMasterView {
                             .tooltip(text_tooltip("Import a profile copied as TOML"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.import_profile_from_clipboard(cx);
+                            })),
+                    )
+                    .child(
+                        subtle_button("prof-import-dsx-btn", "Import DSX")
+                            .h(px(36.0))
+                            .tooltip(text_tooltip("Import profiles from DSX"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_profiles_from_dsx(cx);
                             })),
                     )
                     .child(
