@@ -9,9 +9,10 @@
 //! * Chime: the embedded WAV (scaled by the volume) is written to `$XDG_RUNTIME_DIR` and played
 //!   with `pw-play`, falling back to `paplay`; at most one playback runs at a time.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,17 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tracing::{debug, warn};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{
+    Connection as WlConnection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -31,7 +43,7 @@ use x11rb::protocol::xproto::{
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::*;
-use crate::tray::{DesktopNotification, NotificationClient};
+use crate::tray::{DesktopNotification, send_desktop_notification};
 
 /// Upper bound for one chime playback before the player is stopped.
 const CHIME_MAX_DURATION: Duration = Duration::from_secs(10);
@@ -272,6 +284,487 @@ fn sleep_ms_for(elapsed_ms: f32) -> u64 {
     } else {
         16
     }
+}
+
+/// Blits a premultiplied RGBA8 banner (`src_w`×`src_h`) into a wider `dst_w`×`dst_h`
+/// premultiplied ARGB8888 (little-endian `[b, g, r, a]`) Wayland shm frame at horizontal
+/// offset `offset_x`, applying whole-window fade `alpha`. Pixels outside `0..dst_w` are
+/// clipped cleanly against the screen edge during slide-in/slide-out.
+fn blit_premultiplied_to_wayland_argb(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    offset_x: i32,
+    alpha: u8,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.resize(dst_w * dst_h * 4, 0);
+    if alpha == 0 || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let a = u16::from(alpha);
+    let fade = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+    let copy_h = src_h.min(dst_h);
+    let x_start_src = if offset_x < 0 {
+        (-offset_x) as usize
+    } else {
+        0
+    };
+    let x_start_dst = if offset_x > 0 { offset_x as usize } else { 0 };
+    if x_start_src >= src_w || x_start_dst >= dst_w {
+        return;
+    }
+    let copy_w = (src_w - x_start_src).min(dst_w - x_start_dst);
+    for y in 0..copy_h {
+        let src_row = (y * src_w + x_start_src) * 4;
+        let dst_row = (y * dst_w + x_start_dst) * 4;
+        for x in 0..copy_w {
+            let s = src_row + x * 4;
+            let d = dst_row + x * 4;
+            out[d] = fade(src[s + 2]);
+            out[d + 1] = fade(src[s + 1]);
+            out[d + 2] = fade(src[s]);
+            out[d + 3] = fade(src[s + 3]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wayland layer-shell popup (native Wayland: KWin, Sway, Hyprland, River, ...)
+// ---------------------------------------------------------------------------
+
+struct WlToastState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractional_scale_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    pointer: Option<wl_pointer::WlPointer>,
+    configured_serial: Option<u32>,
+    preferred_fractional_scale: Option<u32>,
+    preferred_buffer_scale: Option<i32>,
+    buffer_busy: [bool; 2],
+    closed: bool,
+    dismissed: bool,
+}
+
+impl WlToastState {
+    fn new() -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            layer_shell: None,
+            viewporter: None,
+            fractional_scale_mgr: None,
+            pointer: None,
+            configured_serial: None,
+            preferred_fractional_scale: None,
+            preferred_buffer_scale: None,
+            buffer_busy: [false; 2],
+            closed: false,
+            dismissed: false,
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &WlConnection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell =
+                        Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_mgr =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_seat" if state.pointer.is_none() => {
+                    let _seat: wl_seat::WlSeat =
+                        registry.bind(name, version.min(7), qh, ());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+delegate_noop!(WlToastState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WlToastState: ignore wl_shm::WlShm);
+delegate_noop!(WlToastState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(WlToastState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WlToastState: ignore wp_viewporter::WpViewporter);
+delegate_noop!(WlToastState: ignore wp_viewport::WpViewport);
+delegate_noop!(WlToastState: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wl_surface::WlSurface, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            if factor > 0 {
+                state.preferred_buffer_scale = Some(factor);
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale > 0 {
+                state.preferred_fractional_scale = Some(scale);
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
+                layer_surface.ack_configure(serial);
+                state.configured_serial = Some(serial);
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for WlToastState {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        slot: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(busy) = state.buffer_busy.get_mut(*slot) {
+                *busy = false;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &WlConnection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WlToastState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            state.dismissed = true;
+        }
+    }
+}
+
+fn create_wayland_shm_file(size: usize) -> XResult<File> {
+    let name = c"dsmaster-toast";
+    // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC` is memory-safe.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a freshly created owned file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let file = File::from(owned);
+    file.set_len(size as u64)?;
+    Ok(file)
+}
+
+/// Renders and animates the toast natively on Wayland using `zwlr_layer_shell_v1`
+/// (`Layer::Overlay`, anchored top-right, zero keyboard focus steal). Returns `Err` if
+/// Wayland or `zwlr_layer_shell_v1` is unavailable (e.g. GNOME Wayland).
+fn run_wayland_toast(payload: &ToastPayload, generation: u64) -> XResult<()> {
+    let conn = WlConnection::connect_to_env()?;
+    let mut event_queue = conn.new_event_queue::<WlToastState>();
+    let qh = event_queue.handle();
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+
+    let mut state = WlToastState::new();
+    event_queue.roundtrip(&mut state)?;
+
+    let compositor = state
+        .compositor
+        .clone()
+        .ok_or("wl_compositor unavailable")?;
+    let shm = state.shm.clone().ok_or("wl_shm unavailable")?;
+    let layer_shell = state
+        .layer_shell
+        .clone()
+        .ok_or("zwlr_layer_shell_v1 unavailable")?;
+
+    let user_scale = 1.25 * (payload.scale_percent.clamp(50, 200) as f32 / 100.0);
+    let logical_banner_w = (CANVAS_W * user_scale).round().max(1.0) as u32;
+    let logical_banner_h = (CANVAS_H * user_scale).round().max(1.0) as u32;
+    let margin_right_logical = (MARGIN_RIGHT_LOGICAL * user_scale).round().max(0.0) as u32;
+    let margin_top_logical = (MARGIN_TOP_LOGICAL * user_scale).round().max(0.0) as i32;
+    // Extending the transparent surface all the way to the right screen edge lets the banner
+    // slide smoothly in and out without per-frame `set_margin` configure roundtrips.
+    let surf_logical_w = logical_banner_w + margin_right_logical;
+    let surf_logical_h = logical_banner_h;
+
+    let surface = compositor.create_surface(&qh, ());
+    let viewport = state
+        .viewporter
+        .as_ref()
+        .map(|vp| vp.get_viewport(&surface, &qh, ()));
+    let fractional_scale = state
+        .fractional_scale_mgr
+        .as_ref()
+        .map(|fs| fs.get_fractional_scale(&surface, &qh, ()));
+
+    let layer_surface = layer_shell.get_layer_surface(
+        &surface,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "dsmaster-toast".to_owned(),
+        &qh,
+        (),
+    );
+    layer_surface.set_anchor(
+        zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Right,
+    );
+    layer_surface.set_exclusive_zone(0);
+    layer_surface.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+    layer_surface.set_size(surf_logical_w, surf_logical_h);
+    layer_surface.set_margin(margin_top_logical, 0, 0, 0);
+    surface.commit();
+
+    // Wait for initial configure + preferred scale from the compositor.
+    event_queue.roundtrip(&mut state)?;
+    if state.configured_serial.is_none() {
+        event_queue.roundtrip(&mut state)?;
+    }
+    if state.closed {
+        return Ok(());
+    }
+
+    let (display_scale, use_viewport) = if let (Some(frac), Some(_)) =
+        (state.preferred_fractional_scale, viewport.as_ref())
+    {
+        ((frac as f32 / 120.0).clamp(1.0, 4.0), true)
+    } else if let Some(int_scale) = state.preferred_buffer_scale {
+        (f32::from(int_scale.clamp(1, 4) as u16), false)
+    } else {
+        (1.0, viewport.is_some())
+    };
+
+    let render_scale = user_scale * display_scale;
+    let pixmap = render_toast_pixmap(payload, render_scale).ok_or("toast rendering failed")?;
+    let (buf_w, buf_h) = if use_viewport {
+        if let Some(vp) = &viewport {
+            vp.set_destination(surf_logical_w as i32, surf_logical_h as i32);
+        }
+        (
+            (surf_logical_w as f32 * display_scale).round().max(1.0) as u32,
+            pixmap.height().max(1),
+        )
+    } else {
+        let int_scale = display_scale.round().clamp(1.0, 4.0) as i32;
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(int_scale);
+        }
+        (
+            surf_logical_w * int_scale as u32,
+            surf_logical_h * int_scale as u32,
+        )
+    };
+
+    let stride = (buf_w * 4) as i32;
+    let frame_bytes = (buf_w as usize) * (buf_h as usize) * 4;
+    let shm_file = create_wayland_shm_file(frame_bytes * 2)?;
+    let pool = shm.create_pool(shm_file.as_fd(), (frame_bytes * 2) as i32, &qh, ());
+    let buffers = [
+        pool.create_buffer(
+            0,
+            buf_w as i32,
+            buf_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &qh,
+            0usize,
+        ),
+        pool.create_buffer(
+            frame_bytes as i32,
+            buf_w as i32,
+            buf_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &qh,
+            1usize,
+        ),
+    ];
+
+    let slide_px = SLIDE_DISTANCE_LOGICAL * render_scale;
+    let mut frame_buf = Vec::with_capacity(frame_bytes);
+    let mut shown: Option<(u8, i32)> = None;
+    let mut next_slot = 0usize;
+    let started = Instant::now();
+
+    let result = (|| -> XResult<()> {
+        loop {
+            // Drain any pending Wayland events (buffer release, pointer clicks, closed) without blocking.
+            let _ = event_queue.dispatch_pending(&mut state);
+            if let Some(guard) = conn.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: valid single pollfd with timeout 0 (non-blocking).
+                let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let _ = guard.read();
+                    let _ = event_queue.dispatch_pending(&mut state);
+                } else {
+                    drop(guard);
+                }
+            }
+
+            if state.closed
+                || state.dismissed
+                || TOAST_GENERATION.load(Ordering::Acquire) != generation
+            {
+                return Ok(());
+            }
+
+            let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+            if elapsed >= TOTAL_MS {
+                return Ok(());
+            }
+
+            let (alpha, offset_x) = animation_frame(elapsed, slide_px);
+            if shown != Some((alpha, offset_x)) {
+                let slot = if !state.buffer_busy[next_slot] {
+                    next_slot
+                } else if !state.buffer_busy[1 - next_slot] {
+                    1 - next_slot
+                } else {
+                    next_slot
+                };
+                blit_premultiplied_to_wayland_argb(
+                    pixmap.data(),
+                    pixmap.width() as usize,
+                    pixmap.height() as usize,
+                    buf_w as usize,
+                    buf_h as usize,
+                    offset_x,
+                    alpha,
+                    &mut frame_buf,
+                );
+                shm_file.write_all_at(&frame_buf, (slot * frame_bytes) as u64)?;
+                state.buffer_busy[slot] = true;
+                surface.attach(Some(&buffers[slot]), 0, 0);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, buf_w as i32, buf_h as i32);
+                } else {
+                    surface.damage(0, 0, surf_logical_w as i32, surf_logical_h as i32);
+                }
+                surface.commit();
+                conn.flush()?;
+                next_slot = 1 - slot;
+                shown = Some((alpha, offset_x));
+            }
+
+            thread::sleep(Duration::from_millis(sleep_ms_for(elapsed)));
+        }
+    })();
+
+    layer_surface.destroy();
+    if let Some(fs) = fractional_scale {
+        fs.destroy();
+    }
+    if let Some(vp) = viewport {
+        vp.destroy();
+    }
+    if let Some(ptr) = state.pointer.take() {
+        ptr.release();
+    }
+    for buf in &buffers {
+        buf.destroy();
+    }
+    pool.destroy();
+    surface.destroy();
+    let _ = conn.flush();
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -559,36 +1052,36 @@ fn fallback_text(payload: &ToastPayload) -> (String, String) {
 }
 
 fn show_notification_fallback(payload: &ToastPayload) {
-    let image = render_toast_pixmap(payload, 1.0).map(|pm| {
-        let rgba = pm
-            .pixels()
-            .iter()
-            .flat_map(|px| {
-                let c = px.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        (pm.width(), pm.height(), rgba)
-    });
+    let image = render_toast_square_icon(payload, 96);
     let (title, body) = fallback_text(payload);
-    let notification = DesktopNotification {
+    send_desktop_notification(DesktopNotification {
         title,
         body,
         critical: false,
         image,
         expire_ms: TOTAL_MS as i32,
-    };
-    if let Err(err) = NotificationClient::connect().and_then(|c| c.notify(&notification)) {
-        debug!("Toast notification fallback failed: {err}");
-    }
+    });
 }
 
 fn run_toast(payload: ToastPayload, generation: u64) {
-    if let Err(err) = run_x11_toast(&payload, generation) {
-        debug!("Toast popup unavailable ({err}); using a desktop notification");
-        if TOAST_GENERATION.load(Ordering::Acquire) == generation {
-            show_notification_fallback(&payload);
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if on_wayland {
+        match run_wayland_toast(&payload, generation) {
+            Ok(()) => return,
+            Err(err) => {
+                debug!("Wayland layer-shell toast unavailable ({err}); using desktop notification");
+            }
         }
+    } else {
+        match run_x11_toast(&payload, generation) {
+            Ok(()) => return,
+            Err(err) => {
+                debug!("X11 toast popup unavailable ({err}); using desktop notification");
+            }
+        }
+    }
+    if TOAST_GENERATION.load(Ordering::Acquire) == generation {
+        show_notification_fallback(&payload);
     }
 }
 
@@ -714,6 +1207,34 @@ mod tests {
             ("DualSense Connected".to_owned(), "Battery 15%".to_owned())
         );
         assert_eq!(fallback_text(&payload(ToastKind::Disconnected)).1, "");
+    }
+
+    #[test]
+    fn blits_wayland_argb_with_horizontal_clip_and_fade() {
+        // 2x1 premultiplied RGBA source: pixel 0 = (200, 100, 50, 255), pixel 1 = (10, 20, 30, 40)
+        let src = [200u8, 100, 50, 255, 10, 20, 30, 40];
+        let mut out = Vec::new();
+        // Shift right by 1 inside a 2px-wide destination: pixel 0 stays transparent, pixel 1 gets src[0], src[1] clips.
+        blit_premultiplied_to_wayland_argb(&src, 2, 1, 2, 1, 1, 255, &mut out);
+        assert_eq!(out, [0, 0, 0, 0, 50, 100, 200, 255]);
+        // Fade to half alpha at offset 0.
+        blit_premultiplied_to_wayland_argb(&src, 2, 1, 2, 1, 0, 128, &mut out);
+        assert_eq!(&out[..4], [25, 50, 100, 128]);
+        // Zero alpha clears the entire frame.
+        blit_premultiplied_to_wayland_argb(&src, 2, 1, 2, 1, 0, 0, &mut out);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn renders_square_fallback_icon() {
+        let (w, h, rgba) =
+            render_toast_square_icon(&payload(ToastKind::Connected), 96).expect("square icon");
+        assert_eq!((w, h), (96, 96));
+        assert_eq!(rgba.len(), 96 * 96 * 4);
+        // Center pixel should be opaque (dark badge / controller), corner should be transparent.
+        assert_eq!(rgba[3], 0);
+        let center = ((48 * 96) + 48) * 4 + 3;
+        assert!(rgba[center] > 200);
     }
 
     /// Live desktop test: `cargo test live_toast -- --ignored --nocapture`.

@@ -504,7 +504,7 @@ fn sync_tray_icons(hwnd: HWND, ctx: &mut TrayWindowCtx, add_main: bool) -> bool 
     };
 
     let mut old_battery_icon = None;
-    let need_battery_hicon = !separate || connected;
+    let need_battery_hicon = connected;
     if need_battery_hicon
         && (ctx.battery_icon_key != Some(battery_key) || ctx.battery_hicon.is_none())
     {
@@ -514,7 +514,7 @@ fn sync_tray_icons(hwnd: HWND, ctx: &mut TrayWindowCtx, add_main: bool) -> bool 
         }
     }
 
-    let main_hicon = if separate {
+    let main_hicon = if separate || !connected {
         ctx.app_hicon
     } else {
         ctx.battery_hicon.unwrap_or(ctx.app_hicon)
@@ -587,8 +587,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     let mut q = ctx.pending_notifications.lock();
                     std::mem::take(&mut *q)
                 };
-                let separate = ctx.state.lock().separate_battery_icon;
-                let notif_icon = if separate {
+                let (separate, connected) = {
+                    let st = ctx.state.lock();
+                    (st.separate_battery_icon, st.connected_count > 0)
+                };
+                let notif_icon = if separate || !connected {
                     ctx.app_hicon
                 } else {
                     ctx.battery_hicon.unwrap_or(ctx.app_hicon)

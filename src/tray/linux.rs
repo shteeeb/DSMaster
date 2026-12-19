@@ -18,20 +18,19 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use ksni::blocking::{Handle as KsniHandle, TrayMethods};
-use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+use ksni::menu::{MenuItem, StandardItem};
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, warn};
-use zbus::zvariant::{Structure, Value};
+use zbus::zvariant::{OwnedObjectPath, Structure, Value};
 
 use super::{TrayAction, TrayState, render_battery_icon_rgba};
-use crate::emu::EmulationMode;
 
 const APP_NAME: &str = "DSMaster";
 /// Icon / desktop-entry id (`packaging/linux/dsmaster.desktop`, Wayland app_id).
@@ -271,7 +270,7 @@ pub fn request_quit() -> bool {
     })
 }
 
-fn register_action_sender(tx: &Sender<TrayAction>) {
+pub(crate) fn register_action_sender(tx: &Sender<TrayAction>) {
     let mut sink = ACTION_SINK.lock();
     sink.tx = Some(tx.clone());
     if std::mem::take(&mut sink.pending_show) {
@@ -279,7 +278,17 @@ fn register_action_sender(tx: &Sender<TrayAction>) {
     }
 }
 
-fn unregister_action_sender(tx: &Sender<TrayAction>) {
+fn ensure_action_sender(tx: &Sender<TrayAction>) {
+    let mut sink = ACTION_SINK.lock();
+    if sink.tx.is_none() {
+        sink.tx = Some(tx.clone());
+        if std::mem::take(&mut sink.pending_show) {
+            let _ = tx.try_send(TrayAction::ShowWindow);
+        }
+    }
+}
+
+pub(crate) fn unregister_action_sender(tx: &Sender<TrayAction>) {
     let mut sink = ACTION_SINK.lock();
     if sink.tx.as_ref().is_some_and(|cur| cur.same_channel(tx)) {
         sink.tx = None;
@@ -450,7 +459,15 @@ fn wake_existing_instance(socket: &Path) {
         let mut stream = UnixStream::connect(socket)?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        stream.write_all(format!("{SHOW_REQUEST}\n").as_bytes())?;
+        let token = std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace));
+        let msg = match token {
+            Some(tok) => format!("{SHOW_REQUEST} {tok}\n"),
+            None => format!("{SHOW_REQUEST}\n"),
+        };
+        stream.write_all(msg.as_bytes())?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut ack = [0u8; 8];
         let _ = stream.read(&mut ack);
@@ -523,8 +540,12 @@ fn handle_instance_client(mut stream: UnixStream) {
     let Ok(reader) = stream.try_clone() else {
         return;
     };
-    let _ = BufReader::new(reader.take(64)).read_line(&mut line);
-    if line.trim() == SHOW_REQUEST {
+    let _ = BufReader::new(reader.take(512)).read_line(&mut line);
+    let mut parts = line.split_whitespace();
+    if parts.next() == Some(SHOW_REQUEST) {
+        if let Some(token) = parts.next() {
+            gpui::linux_set_activation_token(token.to_owned());
+        }
         deliver_show_request();
         let _ = stream.write_all(b"ok\n");
     }
@@ -695,6 +716,13 @@ fn run_notifier(rx: &Receiver<DesktopNotification>) {
     }
 }
 
+/// Sends a freedesktop desktop notification through a shared background worker thread,
+/// avoiding opening a fresh D-Bus connection on every toast fallback.
+pub(crate) fn send_desktop_notification(n: DesktopNotification) {
+    static SHARED_NOTIFIER: OnceLock<Notifier> = OnceLock::new();
+    SHARED_NOTIFIER.get_or_init(Notifier::start).send(n);
+}
+
 // ---------------------------------------------------------------------------
 // StatusNotifierItem
 // ---------------------------------------------------------------------------
@@ -710,11 +738,26 @@ enum TrayRole {
 struct DsTray {
     role: TrayRole,
     state: TrayState,
+    showing_app_icon: bool,
     icons: Arc<Vec<ksni::Icon>>,
     tx: Sender<TrayAction>,
 }
 
 static WATCHER_OFFLINE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Captures an XDG activation token provided by the SNI host (e.g. KDE Plasma) and forwards it
+/// to GPUI so the restored/reopened Wayland window is genuinely focused and raised.
+fn capture_activation_token() {
+    for attempt in 0..5 {
+        if let Some(token) = ksni::current_xdg_activation_token() {
+            gpui::linux_set_activation_token(token);
+            return;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
 
 impl DsTray {
     fn send(&self, action: TrayAction) {
@@ -731,11 +774,22 @@ impl ksni::Tray for DsTray {
     }
 
     fn category(&self) -> ksni::Category {
-        ksni::Category::Hardware
+        match self.role {
+            TrayRole::Main => ksni::Category::ApplicationStatus,
+            TrayRole::Battery => ksni::Category::Hardware,
+        }
     }
 
     fn title(&self) -> String {
         self.state.tooltip()
+    }
+
+    fn icon_name(&self) -> String {
+        if self.showing_app_icon {
+            APP_ID.to_owned()
+        } else {
+            String::new()
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -750,7 +804,13 @@ impl ksni::Tray for DsTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
+        capture_activation_token();
         self.send(TrayAction::ShowWindow);
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        capture_activation_token();
+        self.send(TrayAction::ToggleVisibility);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -759,8 +819,9 @@ impl ksni::Tray for DsTray {
 
     fn watcher_online(&self) {
         if self.role == TrayRole::Main {
-            TRAY_HOST_ONLINE.store(true, Ordering::Release);
-            info!("System tray found; showing the DSMaster tray icon");
+            let hosted = query_sni_host_registered().unwrap_or(true);
+            TRAY_HOST_ONLINE.store(hosted, Ordering::Release);
+            info!(hosted, "System tray found; showing the DSMaster tray icon");
         }
     }
 
@@ -771,12 +832,339 @@ impl ksni::Tray for DsTray {
         if self.role == TrayRole::Main && !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
             warn!(
                 "No system tray found ({reason:?}); the DSMaster tray icon appears once one is \
-                 available (on GNOME, install the AppIndicator extension). Until then, relaunch \
-                 DSMaster to bring back a hidden window."
+                 available (on GNOME, install the AppIndicator extension). Closing the window \
+                 will quit DSMaster until a tray host is available."
             );
         }
         // Keep the service alive so the item registers once a watcher shows up.
         true
+    }
+}
+
+/// Detects Flatpak / Snap sandboxes where claiming a well-known SNI bus name is disallowed.
+fn is_sandboxed() -> bool {
+    Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some()
+}
+
+/// Detects GNOME desktops where the AppIndicator extension ignores `ContextMenu(x, y)` and
+/// only displays a `com.canonical.dbusmenu` menu.
+fn is_gnome_desktop() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|v| {
+            v.split(':')
+                .any(|part| part.eq_ignore_ascii_case("GNOME"))
+                && !v.split(':').any(|part| part.eq_ignore_ascii_case("KDE"))
+        })
+        .unwrap_or(false)
+}
+
+/// Checks `org.kde.StatusNotifierWatcher.IsStatusNotifierHostRegistered` on the session bus.
+fn query_sni_host_registered() -> Option<bool> {
+    let conn = zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(Duration::from_millis(500))
+        .build()
+        .ok()?;
+    query_sni_host_registered_on(&conn)
+}
+
+fn query_sni_host_registered_on(conn: &zbus::blocking::Connection) -> Option<bool> {
+    let proxy = zbus::blocking::fdo::PropertiesProxy::builder(conn)
+        .destination("org.kde.StatusNotifierWatcher")
+        .ok()?
+        .path("/StatusNotifierWatcher")
+        .ok()?
+        .build()
+        .ok()?;
+    let iface = zbus::names::InterfaceName::try_from("org.kde.StatusNotifierWatcher").ok()?;
+    let value = proxy.get(iface, "IsStatusNotifierHostRegistered").ok()?;
+    bool::try_from(value).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Direct StatusNotifierItem over zbus (`Menu = "/NO_DBUSMENU"`, `ContextMenu` → TrayFlyout)
+// ---------------------------------------------------------------------------
+
+static DIRECT_SNI_SEQ: AtomicU32 = AtomicU32::new(1);
+
+struct DirectSniData {
+    role: TrayRole,
+    tooltip: String,
+    showing_app_icon: bool,
+    icons: Arc<Vec<ksni::Icon>>,
+}
+
+struct DirectSniIface {
+    data: Arc<Mutex<DirectSniData>>,
+    tx: Sender<TrayAction>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl DirectSniIface {
+    #[zbus(property)]
+    fn category(&self) -> &'static str {
+        match self.data.lock().role {
+            TrayRole::Main => "ApplicationStatus",
+            TrayRole::Battery => "Hardware",
+        }
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        match self.data.lock().role {
+            TrayRole::Main => APP_ID.to_owned(),
+            TrayRole::Battery => format!("{APP_ID}-battery"),
+        }
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> String {
+        self.data.lock().tooltip.clone()
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &'static str {
+        "Active"
+    }
+
+    #[zbus(property)]
+    fn window_id(&self) -> i32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn menu(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from("/NO_DBUSMENU").expect("valid object path")
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> String {
+        if self.data.lock().showing_app_icon {
+            APP_ID.to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        let icons = Arc::clone(&self.data.lock().icons);
+        icons
+            .iter()
+            .map(|i| (i.width, i.height, i.data.clone()))
+            .collect()
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_movie_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+        (
+            String::new(),
+            Vec::new(),
+            self.data.lock().tooltip.clone(),
+            String::new(),
+        )
+    }
+
+    fn context_menu(&self, x: i32, y: i32) {
+        let _ = self.tx.try_send(TrayAction::OpenFlyout { x, y });
+    }
+
+    fn activate(&self, _x: i32, _y: i32) {
+        let _ = self.tx.try_send(TrayAction::ShowWindow);
+    }
+
+    fn secondary_activate(&self, _x: i32, _y: i32) {
+        let _ = self.tx.try_send(TrayAction::ToggleVisibility);
+    }
+
+    fn scroll(&self, _delta: i32, _orientation: &str) {}
+
+    fn provide_xdg_activation_token(&self, token: &str) {
+        if !token.is_empty() {
+            gpui::linux_set_activation_token(token.to_owned());
+        }
+    }
+}
+
+struct DirectSniItem {
+    role: TrayRole,
+    conn: zbus::blocking::Connection,
+    service_name: String,
+    data: Arc<Mutex<DirectSniData>>,
+    watcher_owner: Option<String>,
+}
+
+impl DirectSniItem {
+    fn spawn(
+        role: TrayRole,
+        tx: &Sender<TrayAction>,
+        state: &TrayState,
+        icon_key: Option<BatteryKey>,
+    ) -> Result<Self, zbus::Error> {
+        let data = Arc::new(Mutex::new(DirectSniData {
+            role,
+            tooltip: state.tooltip(),
+            showing_app_icon: icon_key.is_none(),
+            icons: icons_for(icon_key),
+        }));
+        let iface = DirectSniIface {
+            data: Arc::clone(&data),
+            tx: tx.clone(),
+        };
+        let mut builder = zbus::blocking::connection::Builder::session()?
+            .method_timeout(DBUS_CALL_TIMEOUT)
+            .serve_at("/StatusNotifierItem", iface)?;
+        let well_known = (!is_sandboxed()).then(|| {
+            let seq = DIRECT_SNI_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("org.kde.StatusNotifierItem-{}-{seq}", std::process::id())
+        });
+        if let Some(ref name) = well_known {
+            builder = builder.name(name.as_str())?;
+        }
+        let conn = builder.build()?;
+        let service_name = well_known.unwrap_or_else(|| {
+            conn.unique_name()
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_else(|| "/StatusNotifierItem".to_owned())
+        });
+        let mut item = Self {
+            role,
+            conn,
+            service_name,
+            data,
+            watcher_owner: None,
+        };
+        item.ensure_registered();
+        Ok(item)
+    }
+
+    fn current_watcher_owner(&self) -> Option<String> {
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&self.conn).ok()?;
+        let name = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher").ok()?;
+        dbus.get_name_owner(name).ok().map(|o| o.as_str().to_owned())
+    }
+
+    fn ensure_registered(&mut self) -> bool {
+        let owner = self.current_watcher_owner();
+        if owner.is_none() {
+            self.watcher_owner = None;
+            if self.role == TrayRole::Main {
+                TRAY_HOST_ONLINE.store(false, Ordering::Release);
+                if !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
+                    warn!(
+                        "No system tray found; the DSMaster tray icon appears once one is \
+                         available (on GNOME, install the AppIndicator extension). Closing the \
+                         window will quit DSMaster until a tray host is available."
+                    );
+                }
+            }
+            return false;
+        }
+        if self.watcher_owner == owner {
+            return true;
+        }
+        let reg = self.conn.call_method(
+            Some("org.kde.StatusNotifierWatcher"),
+            "/StatusNotifierWatcher",
+            Some("org.kde.StatusNotifierWatcher"),
+            "RegisterStatusNotifierItem",
+            &self.service_name,
+        );
+        match reg {
+            Ok(_) => {
+                self.watcher_owner = owner;
+                if self.role == TrayRole::Main {
+                    let hosted = query_sni_host_registered_on(&self.conn).unwrap_or(true);
+                    TRAY_HOST_ONLINE.store(hosted, Ordering::Release);
+                    info!(hosted, "System tray found; showing the DSMaster tray icon");
+                }
+                true
+            }
+            Err(err) => {
+                self.watcher_owner = None;
+                if self.role == TrayRole::Main {
+                    TRAY_HOST_ONLINE.store(false, Ordering::Release);
+                    if !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
+                        warn!(
+                            "StatusNotifierWatcher registration failed ({err}); closing the \
+                             window will quit DSMaster until a tray host is available."
+                        );
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn update(&mut self, state: &TrayState, icon_key: Option<BatteryKey>, icon_changed: bool) {
+        self.ensure_registered();
+        {
+            let mut d = self.data.lock();
+            d.tooltip = state.tooltip();
+            d.showing_app_icon = icon_key.is_none();
+            if icon_changed {
+                d.icons = icons_for(icon_key);
+            }
+        }
+        let no_dest: Option<zbus::names::BusName<'_>> = None;
+        if icon_changed {
+            let _ = self.conn.emit_signal(
+                no_dest.as_ref(),
+                "/StatusNotifierItem",
+                "org.kde.StatusNotifierItem",
+                "NewIcon",
+                &(),
+            );
+        }
+        let _ = self.conn.emit_signal(
+            no_dest.as_ref(),
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem",
+            "NewTitle",
+            &(),
+        );
+        let _ = self.conn.emit_signal(
+            no_dest.as_ref(),
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem",
+            "NewToolTip",
+            &(),
+        );
     }
 }
 
@@ -813,63 +1201,36 @@ pub fn tray_host_available() -> bool {
     TRAY_HOST_ONLINE.load(Ordering::Acquire)
 }
 
-/// Builds the context menu, identical in items, order, check and enabled states to the
-/// Windows tray menu.
+/// Minimal fallback dbusmenu used only on GNOME AppIndicator (which ignores `ContextMenu`).
+/// All rich controls live in the shared GPUI `TrayFlyout`.
 fn build_menu(state: &TrayState) -> Vec<MenuItem<DsTray>> {
-    fn action_item(label: &str, action: TrayAction) -> MenuItem<DsTray> {
+    fn action_item(label: &str, action: TrayAction, capture_token: bool) -> MenuItem<DsTray> {
         StandardItem {
             label: label.to_owned(),
-            activate: Box::new(move |t: &mut DsTray| t.send(action)),
+            activate: Box::new(move |t: &mut DsTray| {
+                if capture_token {
+                    capture_activation_token();
+                }
+                t.send(action.clone());
+            }),
             ..Default::default()
         }
         .into()
     }
-    fn check_item(
-        label: &str,
-        checked: bool,
-        enabled: bool,
-        action: TrayAction,
-    ) -> MenuItem<DsTray> {
-        CheckmarkItem {
-            label: label.to_owned(),
-            checked,
-            enabled,
-            activate: Box::new(move |t: &mut DsTray| t.send(action)),
-            ..Default::default()
-        }
-        .into()
-    }
-
     let show_label = if state.window_visible {
         "Hide to Tray"
     } else {
-        "Show DSMaster"
+        "Open DSMaster"
     };
-    let mode = |label: &str, m: EmulationMode| {
-        check_item(
-            label,
-            state.emulation == m,
-            true,
-            TrayAction::SetEmulation(m),
-        )
-    };
-
     vec![
-        action_item(show_label, TrayAction::ToggleVisibility),
-        MenuItem::Separator,
-        mode("Mode: Off (Passthrough)", EmulationMode::None),
-        mode("Mode: Xbox 360", EmulationMode::Xbox360),
-        mode("Mode: DualShock 4", EmulationMode::DualShock4),
-        mode("Mode: DualSense", EmulationMode::DualSense),
-        MenuItem::Separator,
-        check_item(
-            "Cloak Physical Controller",
-            state.cloak_enabled,
-            state.hidhide_available,
-            TrayAction::ToggleCloak,
+        action_item(
+            "Quick Controls…",
+            TrayAction::OpenFlyout { x: 0, y: 0 },
+            true,
         ),
         MenuItem::Separator,
-        action_item("Quit DSMaster", TrayAction::Quit),
+        action_item(show_label, TrayAction::ToggleVisibility, true),
+        action_item("Quit DSMaster", TrayAction::Quit, false),
     ]
 }
 
@@ -887,14 +1248,10 @@ struct IconPlan {
 
 fn plan_icons(state: &TrayState) -> IconPlan {
     let connected = state.connected_count > 0;
-    let key = if connected {
-        (state.battery_percent, state.battery_charging)
-    } else {
-        (None, false)
-    };
+    let key = (state.battery_percent, state.battery_charging);
     let separate = state.separate_battery_icon;
     IconPlan {
-        main: (!separate).then_some(key),
+        main: (!separate && connected).then_some(key),
         battery_item: (separate && connected).then_some(key),
     }
 }
@@ -905,7 +1262,6 @@ enum TrayMsg {
 }
 
 pub struct SystemTray {
-    tx: Sender<TrayAction>,
     state: Arc<Mutex<TrayState>>,
     worker_tx: Sender<TrayMsg>,
     worker: WorkerThread,
@@ -923,10 +1279,9 @@ impl SystemTray {
             WorkerThread::spawn("ds-tray", move || run_tray_worker(tx, state, worker_rx))?
         };
 
-        register_action_sender(&tx);
+        ensure_action_sender(&tx);
         TRAY_STARTED.store(true, Ordering::Release);
         Some(Self {
-            tx,
             state,
             worker_tx,
             worker,
@@ -965,7 +1320,6 @@ impl SystemTray {
 
 impl Drop for SystemTray {
     fn drop(&mut self) {
-        unregister_action_sender(&self.tx);
         let _ = self
             .worker_tx
             .send_timeout(TrayMsg::Shutdown, SHUTDOWN_TIMEOUT);
@@ -973,9 +1327,14 @@ impl Drop for SystemTray {
     }
 }
 
+enum LiveBackend {
+    Direct(DirectSniItem),
+    Ksni(KsniHandle<DsTray>),
+}
+
 /// One spawned SNI item and what it currently shows.
 struct LiveItem {
-    handle: KsniHandle<DsTray>,
+    backend: LiveBackend,
     icon_key: Option<BatteryKey>,
     state: TrayState,
 }
@@ -987,23 +1346,46 @@ impl LiveItem {
         state: &TrayState,
         icon_key: Option<BatteryKey>,
     ) -> Option<Self> {
+        if !is_gnome_desktop() {
+            match DirectSniItem::spawn(role, tx, state, icon_key) {
+                Ok(item) => {
+                    return Some(Self {
+                        backend: LiveBackend::Direct(item),
+                        icon_key,
+                        state: state.clone(),
+                    });
+                }
+                Err(err) => {
+                    if !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
+                        warn!(
+                            "Tray icon unavailable ({err}); closing the window will quit DSMaster"
+                        );
+                    }
+                    return None;
+                }
+            }
+        }
         let tray = DsTray {
             role,
             state: state.clone(),
+            showing_app_icon: icon_key.is_none(),
             icons: icons_for(icon_key),
             tx: tx.clone(),
         };
-        match tray.assume_sni_available(true).spawn() {
+        match tray
+            .disable_dbus_name(is_sandboxed())
+            .assume_sni_available(true)
+            .spawn()
+        {
             Ok(handle) => Some(Self {
-                handle,
+                backend: LiveBackend::Ksni(handle),
                 icon_key,
                 state: state.clone(),
             }),
             Err(err) => {
                 if !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
                     warn!(
-                        "Tray icon unavailable ({err}); relaunch DSMaster to bring back a \
-                         hidden window"
+                        "Tray icon unavailable ({err}); closing the window will quit DSMaster"
                     );
                 }
                 None
@@ -1011,24 +1393,48 @@ impl LiveItem {
         }
     }
 
+    fn needs_registration_retry(&self) -> bool {
+        match &self.backend {
+            LiveBackend::Direct(item) => item.watcher_owner.is_none(),
+            LiveBackend::Ksni(_) => false,
+        }
+    }
+
+    fn retry_registration(&mut self) {
+        if let LiveBackend::Direct(item) = &mut self.backend {
+            item.ensure_registered();
+        }
+    }
+
     fn sync(&mut self, state: &TrayState, icon_key: Option<BatteryKey>) {
         if self.state == *state && self.icon_key == icon_key {
             return;
         }
-        let icons = (self.icon_key != icon_key).then(|| icons_for(icon_key));
-        let next_state = state.clone();
-        self.handle.update(move |t| {
-            t.state = next_state;
-            if let Some(icons) = icons {
-                t.icons = icons;
+        let icon_changed = self.icon_key != icon_key;
+        match &mut self.backend {
+            LiveBackend::Direct(item) => item.update(state, icon_key, icon_changed),
+            LiveBackend::Ksni(handle) => {
+                let icons = icon_changed.then(|| icons_for(icon_key));
+                let next_state = state.clone();
+                let next_app_icon = icon_key.is_none();
+                handle.update(move |t| {
+                    t.state = next_state;
+                    t.showing_app_icon = next_app_icon;
+                    if let Some(icons) = icons {
+                        t.icons = icons;
+                    }
+                });
             }
-        });
+        }
         self.state = state.clone();
         self.icon_key = icon_key;
     }
 
     fn shutdown(self) {
-        self.handle.shutdown().wait();
+        match self.backend {
+            LiveBackend::Direct(item) => drop(item),
+            LiveBackend::Ksni(handle) => handle.shutdown().wait(),
+        }
     }
 }
 
@@ -1051,17 +1457,27 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
         // Spawning only fails without a usable session bus; retry (rate-limited) on changes.
         if main.is_none() && last_spawn_attempt.is_none_or(|t| t.elapsed() >= TRAY_RETRY_INTERVAL) {
             last_spawn_attempt = Some(Instant::now());
-            // ksni registers with the watcher synchronously inside `spawn()` and reports a
-            // missing watcher through `watcher_offline` (which clears the flag); `watcher_online`
-            // only fires on a later reconnect, so assume success up front.
-            TRAY_HOST_ONLINE.store(true, Ordering::Release);
+            if is_gnome_desktop() {
+                TRAY_HOST_ONLINE.store(true, Ordering::Release);
+            }
             main = LiveItem::spawn(TrayRole::Main, &tx, &snapshot, plan.main);
             if main.is_none() {
+                TRAY_HOST_ONLINE.store(false, Ordering::Release);
+            } else if is_gnome_desktop()
+                && TRAY_HOST_ONLINE.load(Ordering::Acquire)
+                && query_sni_host_registered() == Some(false)
+            {
                 TRAY_HOST_ONLINE.store(false, Ordering::Release);
             }
             mark_first_registration_done();
         }
         if let Some(item) = main.as_mut() {
+            if item.needs_registration_retry()
+                && last_spawn_attempt.is_none_or(|t| t.elapsed() >= TRAY_RETRY_INTERVAL)
+            {
+                last_spawn_attempt = Some(Instant::now());
+                item.retry_registration();
+            }
             item.sync(&snapshot, plan.main);
         }
 
@@ -1069,7 +1485,12 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
             plan.battery_item.filter(|_| main.is_some()),
             battery.as_mut(),
         ) {
-            (Some(key), Some(item)) => item.sync(&snapshot, Some(key)),
+            (Some(key), Some(item)) => {
+                if item.needs_registration_retry() {
+                    item.retry_registration();
+                }
+                item.sync(&snapshot, Some(key));
+            }
             (Some(key), None) => {
                 battery = LiveItem::spawn(TrayRole::Battery, &tx, &snapshot, Some(key));
             }
@@ -1081,9 +1502,12 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
             (None, None) => {}
         }
 
-        // Without a registered item (e.g. no session bus yet during early autostart), wake up
-        // on our own to retry instead of waiting for the next state change.
-        let msg = if main.is_none() {
+        // Without a registered item (e.g. no session bus or watcher yet during early autostart),
+        // wake up on our own to retry instead of waiting for the next state change.
+        let need_retry = main
+            .as_ref()
+            .is_none_or(LiveItem::needs_registration_retry);
+        let msg = if need_retry {
             match rx.recv_timeout(TRAY_RETRY_INTERVAL) {
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                 other => other.map_err(|_| ()),
@@ -1108,6 +1532,7 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emu::EmulationMode;
 
     fn state() -> TrayState {
         TrayState {
@@ -1152,68 +1577,70 @@ mod tests {
         assert_eq!(
             plan_icons(&st),
             IconPlan {
-                main: Some((None, false)),
+                main: None,
                 battery_item: None
             }
         );
     }
 
-    /// Same items, order, check and enabled states as the Windows menu; every item reaches
-    /// the action channel.
     #[test]
-    fn menu_matches_windows_context_menu() {
+    fn direct_sni_clicks_match_windows_behaviour() {
         let (tx, rx) = bounded(16);
-        let mut tray = DsTray {
-            role: TrayRole::Main,
-            state: state(),
-            icons: Arc::new(Vec::new()),
+        let iface = DirectSniIface {
+            data: Arc::new(Mutex::new(DirectSniData {
+                role: TrayRole::Main,
+                tooltip: state().tooltip(),
+                showing_app_icon: true,
+                icons: app_tray_icons(),
+            })),
             tx,
         };
-        let menu = build_menu(&tray.state);
-        let shape: Vec<String> = menu
-            .iter()
-            .map(|item| match item {
-                MenuItem::Standard(s) => format!("std:{}:{}", s.label, s.enabled),
-                MenuItem::Checkmark(c) => format!("chk:{}:{}:{}", c.label, c.checked, c.enabled),
-                MenuItem::Separator => "sep".to_owned(),
-                _ => "other".to_owned(),
-            })
-            .collect();
-        assert_eq!(
-            shape,
-            [
-                "std:Hide to Tray:true",
-                "sep",
-                "chk:Mode: Off (Passthrough):false:true",
-                "chk:Mode: Xbox 360:false:true",
-                "chk:Mode: DualShock 4:true:true",
-                "chk:Mode: DualSense:false:true",
-                "sep",
-                "chk:Cloak Physical Controller:true:false",
-                "sep",
-                "std:Quit DSMaster:true",
-            ]
-        );
-        for item in &menu {
-            match item {
-                MenuItem::Standard(s) => (s.activate)(&mut tray),
-                MenuItem::Checkmark(c) => (c.activate)(&mut tray),
-                _ => {}
-            }
-        }
-        ksni::Tray::activate(&mut tray, 0, 0);
+        assert_eq!(iface.category(), "ApplicationStatus");
+        assert_eq!(iface.menu().as_str(), "/NO_DBUSMENU");
+        assert!(!iface.item_is_menu());
+        iface.context_menu(1800, 1060);
+        iface.activate(1800, 1060);
+        iface.secondary_activate(1800, 1060);
         let got: Vec<TrayAction> = rx.try_iter().collect();
         assert_eq!(
             got,
             [
+                TrayAction::OpenFlyout { x: 1800, y: 1060 },
+                TrayAction::ShowWindow,
                 TrayAction::ToggleVisibility,
-                TrayAction::SetEmulation(EmulationMode::None),
-                TrayAction::SetEmulation(EmulationMode::Xbox360),
-                TrayAction::SetEmulation(EmulationMode::DualShock4),
-                TrayAction::SetEmulation(EmulationMode::DualSense),
-                TrayAction::ToggleCloak,
+            ]
+        );
+    }
+
+    #[test]
+    fn gnome_fallback_menu_dispatches_flyout_toggle_and_quit() {
+        let (tx, rx) = bounded(16);
+        let mut tray = DsTray {
+            role: TrayRole::Main,
+            state: state(),
+            showing_app_icon: false,
+            icons: Arc::new(Vec::new()),
+            tx,
+        };
+        let menu = build_menu(&tray.state);
+        for item in &menu {
+            if let MenuItem::Standard(s) = item
+                && s.enabled
+            {
+                (s.activate)(&mut tray);
+            }
+        }
+        ksni::Tray::activate(&mut tray, 0, 0);
+        ksni::Tray::secondary_activate(&mut tray, 0, 0);
+        let got: Vec<TrayAction> = rx.try_iter().collect();
+        assert_eq!(
+            got,
+            [
+                TrayAction::OpenFlyout { x: 0, y: 0 },
+                TrayAction::ToggleVisibility,
                 TrayAction::Quit,
                 TrayAction::ShowWindow,
+                TrayAction::ToggleVisibility,
             ]
         );
     }

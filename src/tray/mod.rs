@@ -10,19 +10,23 @@ pub use self::platform::*;
 
 use crate::emu::EmulationMode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
-    /// Linux tray menu only (Windows: left-click shows, right-click opens the flyout).
+    /// Linux tray menu / middle-click (Windows: left-click shows, right-click opens the flyout).
     #[cfg_attr(windows, allow(dead_code))]
     ToggleVisibility,
     SetEmulation(EmulationMode),
-    /// Linux tray menu only.
-    #[cfg_attr(windows, allow(dead_code))]
-    ToggleCloak,
+    /// Assign (or unpin with `None`) a profile for a controller (shared TrayFlyout).
+    SetControllerProfile {
+        mac: [u8; 6],
+        profile: Option<String>,
+    },
+    /// Disconnect a Bluetooth controller (shared TrayFlyout).
+    DisconnectBluetooth([u8; 6]),
     Quit,
-    /// Open the tray flyout anchored at this screen point (physical pixels; Windows only,
-    /// Linux keeps the StatusNotifierItem menu).
+    /// Open the tray flyout anchored at this screen point (physical pixels on Windows/X11,
+    /// logical screen coords on Wayland).
     OpenFlyout {
         x: i32,
         y: i32,

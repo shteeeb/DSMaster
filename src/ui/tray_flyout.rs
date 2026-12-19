@@ -1,19 +1,21 @@
-//! Tray flyout (Windows): a small borderless window above the tray icon with each connected
-//! controller's connection and battery (and Bluetooth disconnect), the output mode, a profile
-//! select (one per controller when several are connected), and open/quit.
-//! It reads and drives the main view directly and closes as soon as it loses focus.
+//! Shared tray flyout (Windows & Linux): a small borderless popup anchored next to the
+//! tray icon with each connected controller's connection and battery (and Bluetooth
+//! disconnect), the output mode, a profile select (one per controller when several are
+//! connected), and open/quit. Works both when the main window is open and when it is
+//! closed/stashed to the system tray.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Sender;
 use gpui::{
-    Animation, AnimationExt, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Render,
-    SharedString, Subscription, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, deferred, div, ease_out_quint, point, prelude::*, px, size,
+    Animation, AnimationExt, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Render,
+    SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowKind, WindowOptions, deferred, div, ease_out_quint, point,
+    prelude::*, px, size,
 };
 
-use super::DsMasterView;
 use super::icons::{check_icon, chevron_down_icon, power_icon};
 use super::native_window;
 use super::theme::{
@@ -47,13 +49,126 @@ const MODES: [(EmulationMode, &str); 4] = [
     (EmulationMode::DualSense, "DualSense"),
 ];
 
-/// Opens the flyout anchored at the tray icon (`anchor`, physical screen pixels), sized for
-/// `controllers` connected controllers, or closes it when it is already open.
+/// Pure geometry calculation for Wayland layer-shell popup placement given the SNI click
+/// coordinates `anchor` and the target output's `(ox, oy, dw, dh, scale)` logical bounds.
+///
+/// When `anchor_is_physical` is `true` (KDE Plasma 6 multiplies `ContextMenu(x, y)` by the
+/// output's device pixel ratio), or when `anchor` lies outside the output's logical bounds,
+/// `anchor` is divided by `scale` to convert it into Wayland logical coordinates.
+#[cfg(target_os = "linux")]
+fn compute_wayland_popup_placement(
+    anchor: (i32, i32),
+    display: Option<(i32, i32, i32, i32, f32)>,
+    anchor_is_physical: bool,
+    w: f32,
+) -> gpui::LinuxPopupPlacement {
+    const GAP: i32 = 8;
+    let Some((ox, oy, raw_dw, raw_dh, raw_scale)) = display else {
+        return gpui::LinuxPopupPlacement {
+            anchor_top: false,
+            anchor_right: true,
+            margin_x: GAP,
+            margin_y: GAP,
+        };
+    };
+    let dw = raw_dw.max(w.round() as i32 + GAP * 2);
+    let dh = raw_dh.max(200);
+    let wi = w.round() as i32;
+    let scale = if raw_scale.is_finite() && raw_scale > 0.5 {
+        raw_scale
+    } else {
+        1.0
+    };
+
+    if anchor.0 == 0 && anchor.1 == 0 {
+        return gpui::LinuxPopupPlacement {
+            anchor_top: false,
+            anchor_right: true,
+            margin_x: GAP,
+            margin_y: GAP,
+        };
+    }
+
+    let exceeds_logical = anchor.0 >= ox + dw || anchor.1 >= oy + dh;
+    let (ax, ay) = if (anchor_is_physical || exceeds_logical) && (scale - 1.0).abs() > 0.01 {
+        (
+            (anchor.0 as f32 / scale).round() as i32,
+            (anchor.1 as f32 / scale).round() as i32,
+        )
+    } else {
+        anchor
+    };
+
+    let rel_x = ax - ox;
+    let rel_y = ay - oy;
+    let anchor_top = rel_y < dh / 2;
+    let anchor_right = rel_x >= dw / 2;
+    let max_margin = (dw - wi - GAP).max(GAP);
+    let margin_x = if anchor_right {
+        (dw - rel_x - wi / 2).clamp(GAP, max_margin)
+    } else {
+        (rel_x - wi / 2).clamp(GAP, max_margin)
+    };
+    gpui::LinuxPopupPlacement {
+        anchor_top,
+        anchor_right,
+        margin_x,
+        margin_y: GAP,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_kde_desktop() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|v| v.split(':').any(|p| p.eq_ignore_ascii_case("KDE")))
+        .unwrap_or(false)
+}
+
+/// Computes Wayland layer-shell anchor corner and margins from the SNI click coordinates
+/// and GPUI's Wayland output list, placing the flyout right next to the clicked tray icon.
+#[cfg(target_os = "linux")]
+fn wayland_popup_placement(anchor: (i32, i32), w: f32, cx: &App) -> gpui::LinuxPopupPlacement {
+    let kde = is_kde_desktop();
+    let outputs = gpui::linux_wayland_output_scales();
+    let target = outputs
+        .iter()
+        .copied()
+        .find(|&(ox, oy, dw, dh, scale)| {
+            let (ax, ay) = if kde && (scale - 1.0).abs() > 0.01 {
+                (
+                    (anchor.0 as f32 / scale).round() as i32,
+                    (anchor.1 as f32 / scale).round() as i32,
+                )
+            } else {
+                anchor
+            };
+            ax >= ox && ax < ox + dw && ay >= oy && ay < oy + dh
+        })
+        .or_else(|| outputs.first().copied())
+        .or_else(|| {
+            cx.displays().first().map(|disp| {
+                let b = disp.bounds();
+                (
+                    f32::from(b.origin.x) as i32,
+                    f32::from(b.origin.y) as i32,
+                    f32::from(b.size.width) as i32,
+                    f32::from(b.size.height) as i32,
+                    1.0,
+                )
+            })
+        });
+    let placement = compute_wayland_popup_placement(anchor, target, kde, w);
+    tracing::debug!(?anchor, ?target, kde, ?placement, "Wayland tray flyout placement");
+    placement
+}
+
+/// Opens the flyout anchored at the tray icon (`anchor`, screen pixels), sized for
+/// `controllers` connected controllers.
 pub fn toggle(
     anchor: (i32, i32),
     controllers: usize,
     flyout_closed_at: &Rc<Cell<Option<Instant>>>,
-    cx: &mut Context<DsMasterView>,
+    cx: &mut App,
 ) {
     if flyout_closed_at
         .get()
@@ -66,8 +181,14 @@ pub fn toggle(
     // shared Profile row.
     let shared_row = if controllers > 1 { 8.0 } else { ROW_H + 8.0 };
     let h = H - (ROW_H + 8.0) + shared_row + CONTROLLER_ROW_H * extra as f32;
-    let main = cx.weak_entity();
     let closed_at = Rc::clone(flyout_closed_at);
+
+    let on_wayland = cfg!(target_os = "linux") && cx.compositor_name() != "X11";
+    #[cfg(target_os = "linux")]
+    if on_wayland {
+        gpui::linux_set_next_popup_placement(wayland_popup_placement(anchor, W, cx));
+    }
+
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
             point(px(0.0), px(0.0)),
@@ -75,63 +196,89 @@ pub fn toggle(
         ))),
         titlebar: None,
         focus: true,
-        // Shown natively once it is placed next to the tray.
-        show: false,
+        // Shown natively by `place_flyout` on Windows/X11; shown directly on Wayland layer-shell.
+        show: on_wayland,
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Opaque,
+        window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+        window_background: if on_wayland {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         ..Default::default()
     };
-    // Opening draws the first frame right away, and that frame reads the main view, so wait
-    // until the main view's current update (this tray action) has finished.
     cx.defer(move |cx| {
-        let _ = cx.open_window(options, move |window, cx| {
-            let raw = crate::native_window_id(window, cx);
-            native_window::place_flyout(raw, anchor, W, h, BORDER_STRONG);
-            cx.new(|cx| TrayFlyout::new(main, closed_at, window, cx))
-        });
+        if let Ok(handle) = cx.open_window(options, move |window, cx| {
+            if !on_wayland {
+                let raw = crate::native_window_id(window, cx);
+                native_window::place_flyout(raw, anchor, W, h, BORDER_STRONG);
+            }
+            cx.new(|cx| TrayFlyout::new(closed_at, window, cx))
+        }) {
+            if cx.has_global::<super::AppTrayHost>() {
+                cx.global_mut::<super::AppTrayHost>().flyout_window = Some(handle);
+            }
+        }
     });
 }
 
 pub struct TrayFlyout {
-    main: WeakEntity<DsMasterView>,
     focus: FocusHandle,
     /// The open profile menu, by controller slot.
     profiles_open: Option<usize>,
     profiles_closed: Option<(usize, Instant)>,
     _deactivate: Subscription,
     _main_changed: Subscription,
+    _poll_task: Task<()>,
 }
 
 impl TrayFlyout {
     fn new(
-        main: WeakEntity<DsMasterView>,
         closed_at: Rc<Cell<Option<Instant>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let _deactivate = cx.observe_window_activation(window, move |_, window, _| {
-            if !window.is_window_active() {
+        let opened_at = Instant::now();
+        let was_active = Rc::new(Cell::new(window.is_window_active()));
+        let was_active_cb = Rc::clone(&was_active);
+        let _deactivate = cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                was_active_cb.set(true);
+            } else if was_active_cb.get() || opened_at.elapsed() > Duration::from_millis(250) {
                 closed_at.set(Some(Instant::now()));
+                if cx.has_global::<super::AppTrayHost>() {
+                    cx.global_mut::<super::AppTrayHost>().flyout_window = None;
+                }
                 window.remove_window();
             }
         });
-        // Mode, profile and battery changes land in the main view; mirror them.
-        let _main_changed = match main.upgrade() {
+        // Mode, profile and battery changes land in the main view when open; mirror them.
+        let main = super::flyout_snapshot(cx).and_then(|s| s.main);
+        let _main_changed = match main.and_then(|m| m.upgrade()) {
             Some(m) => cx.observe(&m, |_, _, cx| cx.notify()),
             None => Subscription::new(|| {}),
         };
+        // Keep battery/controller/mode state live when the main window is closed to the tray.
+        let _poll_task = cx.spawn(async move |weak_this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if weak_this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
         Self {
-            main,
             focus,
             profiles_open: None,
             profiles_closed: None,
             _deactivate,
             _main_changed,
+            _poll_task,
         }
     }
 
@@ -154,6 +301,7 @@ impl TrayFlyout {
         pinned: bool,
         profiles: &[String],
         drop_down: bool,
+        tx: &Sender<TrayAction>,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.profiles_open == Some(slot);
@@ -198,7 +346,7 @@ impl TrayFlyout {
             return ctl;
         }
         let set = |id: (&'static str, usize), name: Option<String>, cx: &mut Context<Self>| {
-            let main = self.main.clone();
+            let tx = tx.clone();
             div()
                 .id(id)
                 .flex_shrink_0()
@@ -213,10 +361,9 @@ impl TrayFlyout {
                 .cursor_pointer()
                 .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let name = name.clone();
-                    let _ = main.update(cx, |v, cx| {
-                        v.set_controller_profile(mac, name);
-                        v.commit_config(cx);
+                    let _ = tx.try_send(TrayAction::SetControllerProfile {
+                        mac,
+                        profile: name.clone(),
                     });
                     this.close_profiles(cx);
                 }))
@@ -276,22 +423,8 @@ impl TrayFlyout {
 }
 
 /// Switches a Bluetooth controller off (same call as Device info).
-fn disconnect_bluetooth(main: &WeakEntity<DsMasterView>, mac: [u8; 6], cx: &mut gpui::App) {
-    let _ = main.update(cx, |v, cx| {
-        let Some(engine) = &v.engine else {
-            return;
-        };
-        match engine.disconnect_bluetooth_mac(mac) {
-            Ok(()) => {
-                v.set_status_notice("Bluetooth controller disconnected", Some(super::NOTICE_TTL))
-            }
-            Err(e) => v.set_status_notice(
-                format!("Bluetooth disconnect failed: {e}"),
-                Some(super::NOTICE_ERROR_TTL),
-            ),
-        }
-        cx.notify();
-    });
+fn disconnect_bluetooth(tx: &Sender<TrayAction>, mac: [u8; 6]) {
+    let _ = tx.try_send(TrayAction::DisconnectBluetooth(mac));
 }
 
 /// Battery glyph: a small outlined cell filled to `pct` in the tray icon's colours.
@@ -382,15 +515,6 @@ fn section_label(text: &'static str) -> Div {
         .child(text)
 }
 
-/// Snapshots of the controllers that are connected right now.
-fn connected_controllers(v: &DsMasterView) -> Vec<TelemetrySnapshot> {
-    v.handles
-        .iter()
-        .map(|h| h.read())
-        .filter(|s| s.active)
-        .collect()
-}
-
 /// A controller's name with its link and battery, then `control` (its profile select) or,
 /// without one, Disconnect when it is on Bluetooth; `None` is the placeholder shown with no
 /// controller connected.
@@ -398,7 +522,7 @@ fn controller_row(
     snap: Option<&TelemetrySnapshot>,
     i: usize,
     control: Option<Div>,
-    main: &WeakEntity<DsMasterView>,
+    tx: &Sender<TrayAction>,
 ) -> Div {
     let Some(snap) = snap else {
         return div()
@@ -464,7 +588,7 @@ fn controller_row(
     }
     if snap.transport == Transport::Bluetooth {
         let mac = snap.mac_address;
-        let main = main.clone();
+        let tx = tx.clone();
         row = row.child(
             div()
                 .id(("fly-disconnect", i))
@@ -477,7 +601,7 @@ fn controller_row(
                 .text_color(color(DANGER))
                 .cursor_pointer()
                 .hover(|s| s.bg(color(DANGER_SURFACE_HOVER)))
-                .on_click(move |_, _, cx| disconnect_bluetooth(&main, mac, cx))
+                .on_click(move |_, _, _| disconnect_bluetooth(&tx, mac))
                 .child("Disconnect"),
         );
     }
@@ -493,6 +617,9 @@ impl Render for TrayFlyout {
                     if this.profiles_open.is_some() {
                         this.close_profiles(cx);
                     } else {
+                        if cx.has_global::<super::AppTrayHost>() {
+                            cx.global_mut::<super::AppTrayHost>().flyout_window = None;
+                        }
                         window.remove_window();
                     }
                 }
@@ -500,38 +627,39 @@ impl Render for TrayFlyout {
             .size_full()
             .font_family(FONT_SANS)
             .bg(color(SURFACE))
-            .text_color(color(TEXT));
-        let Some(main) = self.main.upgrade() else {
+            .text_color(color(TEXT))
+            .when(cfg!(target_os = "linux"), |d| {
+                d.rounded(px(10.0))
+                    .border_1()
+                    .border_color(color(BORDER_STRONG))
+            });
+        let Some(snap) = super::flyout_snapshot(cx) else {
             return root;
         };
-        let v = main.read(cx);
-        let controllers = connected_controllers(v);
-        let tray = v.build_tray_state();
-        let profiles: Vec<String> = v.config.profiles.iter().map(|p| p.name.clone()).collect();
-        let tx = v.tray_tx.clone();
+        let controllers = &snap.controllers;
+        let profiles = &snap.profiles;
+        let tx = snap.tx.clone();
         let multi = controllers.len() > 1;
         let select_for = |slot: usize, mac: [u8; 6], drop_down, cx: &mut Context<Self>| {
-            let v = main.read(cx);
-            let current = v.config.profile_name_for(mac).to_owned();
-            let pinned = v.config.pinned_profile(mac).is_some();
-            self.profile_select(slot, mac, &current, pinned, &profiles, drop_down, cx)
+            let (current, pinned) = snap.profile_for(mac);
+            self.profile_select(slot, mac, current, pinned, profiles, drop_down, &tx, cx)
         };
 
         // ── Who: one row per connected controller (name, link, battery, Bluetooth disconnect;
         // with several, each has its own profile select).
         let mut header = div().px_4().pt_4().flex().flex_col().gap_3();
         if controllers.is_empty() {
-            header = header.child(controller_row(None, 0, None, &self.main));
+            header = header.child(controller_row(None, 0, None, &tx));
         }
-        for (i, snap) in controllers.iter().enumerate() {
+        for (i, c) in controllers.iter().enumerate() {
             let select = multi.then(|| {
-                let mac = snap.mac_address;
-                let main = self.main.clone();
+                let mac = c.mac_address;
+                let disc_tx = tx.clone();
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(snap.transport == Transport::Bluetooth, |d| {
+                    .when(c.transport == Transport::Bluetooth, |d| {
                         d.child(
                             div()
                                 .id(("fly-disconnect-icon", i))
@@ -549,13 +677,13 @@ impl Render for TrayFlyout {
                                         .border_color(color(DANGER_BORDER))
                                 })
                                 .tooltip(text_tooltip("Disconnect"))
-                                .on_click(move |_, _, cx| disconnect_bluetooth(&main, mac, cx))
+                                .on_click(move |_, _, _| disconnect_bluetooth(&disc_tx, mac))
                                 .child(power_icon(14.0, DANGER)),
                         )
                     })
                     .child(select_for(i, mac, true, cx))
             });
-            header = header.child(controller_row(Some(snap), i, select, &self.main));
+            header = header.child(controller_row(Some(c), i, select, &tx));
         }
 
         // ── Output: segmented control in a recessed well.
@@ -568,14 +696,15 @@ impl Render for TrayFlyout {
             .border_1()
             .border_color(color(BORDER));
         for (mode, label) in MODES {
-            let tx = tx.clone();
+            let mode_tx = tx.clone();
             modes = modes.child(
-                segmented_button(format!("fly-mode-{label}"), label, tray.emulation == mode)
+                segmented_button(format!("fly-mode-{label}"), label, snap.emulation == mode)
                     .flex_1()
                     .px_1()
-                    .on_click(move |_, _, _| {
-                        let _ = tx.try_send(TrayAction::SetEmulation(mode));
-                    }),
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = mode_tx.try_send(TrayAction::SetEmulation(mode));
+                        cx.notify();
+                    })),
             );
         }
 
@@ -609,8 +738,11 @@ impl Render for TrayFlyout {
                 div()
                     .p_1p5()
                     .child(menu_item("fly-open", "Open DSMaster", false).on_click(
-                        move |_, window, _| {
+                        move |_, window, cx| {
                             let _ = open_tx.try_send(TrayAction::ShowWindow);
+                            if cx.has_global::<super::AppTrayHost>() {
+                                cx.global_mut::<super::AppTrayHost>().flyout_window = None;
+                            }
                             window.remove_window();
                         },
                     ))
@@ -625,5 +757,31 @@ impl Render for TrayFlyout {
             Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
             |el, t| el.opacity(t).relative().top(px(8.0 * (1.0 - t))),
         ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centers_flyout_under_top_panel_icon_on_fractional_scaled_output() {
+        // Real KDE Plasma 6 log: 2560x1600 @ 1.25x = 2048x1280 logical output;
+        // Plasma sends ContextMenu(2116, 23) in physical pixels -> logical (1693, 18).
+        let p = compute_wayland_popup_placement((2116, 23), Some((0, 0, 2048, 1280, 1.25)), true, W);
+        assert!(p.anchor_top);
+        assert!(p.anchor_right);
+        // Right margin = 2048 - 1693 - 170 = 185px (centered directly under x=1693).
+        assert_eq!(p.margin_x, 185);
+        assert_eq!(p.margin_y, 8);
+    }
+
+    #[test]
+    fn clamps_flyout_near_screen_edge_and_handles_bottom_panel() {
+        let p = compute_wayland_popup_placement((2020, 1260), Some((0, 0, 2048, 1280, 1.0)), false, W);
+        assert!(!p.anchor_top);
+        assert!(p.anchor_right);
+        assert_eq!(p.margin_x, 8);
+        assert_eq!(p.margin_y, 8);
     }
 }

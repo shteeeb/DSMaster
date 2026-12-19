@@ -16,11 +16,9 @@ mod ui;
 mod updater;
 
 use std::borrow::Cow;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::cloak::HidHideManager;
@@ -28,10 +26,9 @@ use crate::emu::dualsense::is_usbip_win2_installed;
 use crate::emu::vigem::is_vigem_installed;
 use crate::engine::Engine;
 use crate::engine::profiles_store::load_config;
-use crate::ui::{DsMasterView, WindowControlState};
 
 /// Main window title (also used to identify the window on X11).
-const WINDOW_TITLE: &str = "DSMaster";
+pub(crate) const WINDOW_TITLE: &str = "DSMaster";
 
 /// Desktop identity on Linux: Wayland `app_id`, X11 `WM_CLASS`, and the desktop file id
 /// (`packaging/linux/dsmaster.desktop`, icon name `dsmaster`).
@@ -58,7 +55,7 @@ fn default_log_filter() -> tracing_subscriber::EnvFilter {
 /// buttons. The background is transparent so the shadow inset around the frame is
 /// see-through; the UI paints every pixel of the content itself.
 #[cfg(target_os = "linux")]
-fn platform_window_options(options: WindowOptions) -> WindowOptions {
+pub(crate) fn platform_window_options(options: WindowOptions) -> WindowOptions {
     WindowOptions {
         app_id: Some(LINUX_APP_ID.to_owned()),
         window_decorations: Some(gpui::WindowDecorations::Client),
@@ -68,8 +65,24 @@ fn platform_window_options(options: WindowOptions) -> WindowOptions {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn platform_window_options(options: WindowOptions) -> WindowOptions {
+pub(crate) fn platform_window_options(options: WindowOptions) -> WindowOptions {
     options
+}
+
+pub(crate) fn main_window_options(show: bool, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1560.0), px(940.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(1120.0), px(700.0))),
+        show,
+        titlebar: Some(TitlebarOptions {
+            title: Some(WINDOW_TITLE.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    platform_window_options(options)
 }
 
 /// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows.
@@ -86,16 +99,24 @@ pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
         .unwrap_or(0)
 }
 
-/// Raw native window id on Linux: the X11 window id, or 0 on Wayland (surfaces have no
-/// global id). GPUI's X11 backend panics in `HasWindowHandle::window_handle`, so the id is
-/// looked up through the X server instead.
+/// Raw native window id on Linux: the X11 window id (via `HasWindowHandle` on patched GPUI,
+/// with tree-walk fallback), or 0 on Wayland (surfaces have no global id).
 #[cfg(target_os = "linux")]
-pub(crate) fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
-    if cx.compositor_name() == "X11" {
-        ui::native_window::find_own_x11_window(LINUX_APP_ID, WINDOW_TITLE)
-    } else {
-        0
+pub(crate) fn native_window_id(window: &gpui::Window, cx: &App) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if cx.compositor_name() != "X11" {
+        return 0;
     }
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Xcb(w) => Some(w.window.get() as isize),
+            RawWindowHandle::Xlib(w) => Some(w.window as isize),
+            _ => None,
+        })
+        .filter(|&id| id != 0)
+        .unwrap_or_else(|| ui::native_window::find_own_x11_window(LINUX_APP_ID, WINDOW_TITLE))
 }
 
 fn main() {
@@ -116,9 +137,21 @@ fn main() {
     tray::init_app_user_model_id();
     updater::cleanup_old_binary();
     #[cfg(target_os = "linux")]
-    let _ = std::thread::Builder::new()
-        .name("ds-stale-audio".to_owned())
-        .spawn(emu::audio_device::cleanup_stale_endpoints);
+    {
+        // Allow hiding to the system tray by closing the main window without terminating GPUI's
+        // event loop; DSMaster quits explicitly when requested or when no tray host exists.
+        gpui::linux_set_quit_on_last_window_closed(false);
+        let wayland_icons: Vec<(u32, u32, Vec<u8>)> = [16u32, 32, 48, 64, 128]
+            .into_iter()
+            .filter_map(|s| tray::render_app_icon_rgba(s).map(|rgba| (s, s, rgba)))
+            .collect();
+        if !wayland_icons.is_empty() {
+            gpui::linux_set_window_icon_rgba(wayland_icons);
+        }
+        let _ = std::thread::Builder::new()
+            .name("ds-stale-audio".to_owned())
+            .spawn(emu::audio_device::cleanup_stale_endpoints);
+    }
 
     let vigem_available = is_vigem_installed();
     let hidhide_available = HidHideManager::is_available();
@@ -135,68 +168,19 @@ fn main() {
             Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-700.ttf").as_slice()),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1560.0), px(940.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(1120.0), px(700.0))),
-            show: !start_hidden,
-            titlebar: Some(TitlebarOptions {
-                title: Some(WINDOW_TITLE.into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let options = platform_window_options(options);
-
         let engine_res = engine_opt
             .take()
             .unwrap_or_else(|| Err("Engine already initialized".to_owned()));
 
-        let _ = cx.open_window(options, move |window, cx| {
-            let raw_hwnd = native_window_id(window, cx);
-
-            tray::apply_window_icon(raw_hwnd);
-
-            let ctl = WindowControlState {
-                raw_hwnd,
-                work_in_background: Arc::new(AtomicBool::new(initial_config.work_in_background)),
-                window_hidden: Arc::new(AtomicBool::new(start_hidden)),
-                force_quit: Arc::new(AtomicBool::new(false)),
-            };
-
-            let view = cx.new(|cx| {
-                DsMasterView::new(
-                    engine_res,
-                    vigem_available,
-                    hidhide_available,
-                    vds_available,
-                    initial_config,
-                    ctl,
-                    window,
-                    cx,
-                )
-            });
-
-            let view_for_close = view.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                view_for_close.update(cx, |v, cx| v.handle_close_request(window, cx))
-            });
-
-            // GPUI on Linux ignores `show: false`; hide (or minimize) once the window exists.
-            if start_hidden && cfg!(target_os = "linux") {
-                let view_for_hide = view.clone();
-                window.on_next_frame(move |window, cx| {
-                    view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
-                });
-            }
-
-            view
-        });
-
-        if !start_hidden {
-            cx.activate(true);
-        }
+        ui::start_app(
+            engine_res,
+            vigem_available,
+            hidhide_available,
+            vds_available,
+            initial_config,
+            start_hidden,
+            cx,
+        );
     });
 }
 
@@ -226,9 +210,14 @@ fn install_termination_handler() {
             while unsafe { libc::sigwait(&set, &mut sig) } != 0 {}
             tracing::info!(signal = sig, "Termination signal received; shutting down");
             if tray::request_quit() {
-                // Safety net if the UI is wedged: give the clean shutdown a few seconds.
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                // Safety net if the UI is wedged: wait longer than `shutdown_all`'s worst-case
+                // bounded teardown (tray + notifier + audio endpoints) before forcing exit.
+                std::thread::sleep(std::time::Duration::from_secs(9));
                 tracing::warn!("Clean shutdown timed out; exiting");
+            } else {
+                // App hadn't registered its quit channel yet; still wait for any virtual audio
+                // teardown so PipeWire/PulseAudio modules are not left behind.
+                emu::audio_device::wait_for_teardown(std::time::Duration::from_secs(2));
             }
             std::process::exit(0);
         });

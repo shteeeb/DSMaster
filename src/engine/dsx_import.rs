@@ -46,7 +46,32 @@ fn steam_libraries() -> Vec<PathBuf> {
 
 #[cfg(not(windows))]
 fn steam_libraries() -> Vec<PathBuf> {
-    Vec::new()
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let roots = [
+        home.join(".local/share/Steam"),
+        home.join(".steam/steam"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ];
+    let mut libs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !libs.contains(&p) {
+            libs.push(p);
+        }
+    };
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Ok(vdf) = fs::read_to_string(root.join("steamapps/libraryfolders.vdf")) {
+            for lib in vdf_library_paths(&vdf) {
+                push_unique(lib);
+            }
+        }
+        push_unique(root);
+    }
+    libs
 }
 
 #[cfg(windows)]

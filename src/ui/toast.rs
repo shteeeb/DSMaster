@@ -350,6 +350,59 @@ pub fn render_toast_pixmap(payload: &ToastPayload, scale: f32) -> Option<tiny_sk
     Some(pixmap)
 }
 
+/// Renders a square (`size`×`size`) rounded controller icon with straight RGBA8 pixels,
+/// suitable for freedesktop desktop notifications (`image-data`) where a wide pill banner
+/// would be squashed.
+#[cfg(target_os = "linux")]
+pub fn render_toast_square_icon(payload: &ToastPayload, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let size = size.clamp(32, 256);
+    let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
+    let s = size as f32;
+    let accent = match payload.kind {
+        ToastKind::Connected => format_hex(payload.led_rgb),
+        ToastKind::Disconnected => "#525866".to_owned(),
+        ToastKind::LowBattery => "#ef4444".to_owned(),
+    };
+    let bg_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
+            <rect x="2" y="2" width="{w}" height="{w}" rx="{r}" fill="#141821" stroke="{accent}" stroke-opacity="0.65" stroke-width="2.5"/>
+        </svg>"##,
+        w = s - 4.0,
+        r = (s * 0.22).round(),
+    );
+    if let Ok(bg_tree) = resvg::usvg::Tree::from_str(&bg_svg, &resvg::usvg::Options::default()) {
+        resvg::render(&bg_tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    }
+    let led_for_svg = match payload.kind {
+        ToastKind::Connected => Some(payload.led_rgb),
+        ToastKind::Disconnected => None,
+        ToastKind::LowBattery => Some([239, 68, 68]),
+    };
+    let template = select_svg_template(payload.appearance, payload.is_edge);
+    let tinted = tint_controller_svg(template, led_for_svg);
+    let ctrl_tree = resvg::usvg::Tree::from_str(&tinted, &resvg::usvg::Options::default()).ok()?;
+    let pad = s * 0.14;
+    let box_s = (s - 2.0 * pad).max(1.0);
+    let ts = ctrl_tree.size();
+    let cs = (box_s / ts.width().max(1.0)).min(box_s / ts.height().max(1.0));
+    let tx = (s - ts.width() * cs) * 0.5;
+    let ty = (s - ts.height() * cs) * 0.5;
+    resvg::render(
+        &ctrl_tree,
+        tiny_skia::Transform::from_scale(cs, cs).post_translate(tx, ty),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|px| {
+            let c = px.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Some((size, size, rgba))
+}
+
 /// Computes `(alpha 0..=255, slide_offset_px)` for slide-left fade-in / slide-right fade-out.
 pub fn animation_frame(elapsed_ms: f32, slide_px: f32) -> (u8, i32) {
     if elapsed_ms < ENTER_MS {

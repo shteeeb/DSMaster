@@ -27,10 +27,10 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
 
 use gpui::{
-    Bounds, ClipboardItem, Context, RenderImage, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, ScrollHandle, SharedString, Subscription,
-    Task, Window, WindowControlArea, canvas, deferred, div, ease_out_quint, point, prelude::*, px,
-    relative, Animation, AnimationExt,
+    Animation, AnimationExt, App, AsyncApp, Bounds, ClipboardItem, Context, Div, FocusHandle,
+    FontWeight, Global, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Pixels, RenderImage, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
+    WindowHandle, canvas, deferred, div, ease_out_quint, point, prelude::*, px, relative,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
@@ -364,6 +364,7 @@ const KEY_EVENT_HOTKEY_RECORDING: bool = !cfg!(windows);
 /// Whether closing the main window must explicitly quit the app. GPUI on Linux keeps the
 /// event loop alive while any window exists (e.g. a toast popup), so a real close quits
 /// explicitly; Windows keeps its existing behaviour.
+#[cfg(not(target_os = "linux"))]
 const QUIT_ON_MAIN_WINDOW_CLOSE: bool = !cfg!(windows);
 
 const CONNECT_NOTIFY_BATTERY_WAIT: Duration = Duration::from_secs(3);
@@ -634,6 +635,821 @@ fn build_visible_digest(
     }
 }
 
+/// Maximum duration an inactive Wayland window holds the 3D gyro renderer before releasing it.
+#[cfg(target_os = "linux")]
+const WAYLAND_INACTIVE_RELEASE_AFTER: Duration = Duration::from_secs(5);
+
+fn current_tray_battery_for(
+    snapshots: &[TelemetrySnapshot],
+    selected_idx: usize,
+) -> Option<(u8, bool)> {
+    let snap = snapshots.get(selected_idx).or_else(|| snapshots.first())?;
+    if snap.battery_status == BatteryStatus::Unknown {
+        return None;
+    }
+    Some((
+        snap.battery_percent,
+        snap.battery_status == BatteryStatus::Charging,
+    ))
+}
+
+fn tray_battery_digest(snapshots: &[TelemetrySnapshot]) -> Vec<(u64, Option<u8>, bool)> {
+    snapshots
+        .iter()
+        .filter(|s| s.active)
+        .map(|s| {
+            let pct = (s.battery_status != BatteryStatus::Unknown).then_some(s.battery_percent);
+            (s.session_id, pct, s.battery_status == BatteryStatus::Charging)
+        })
+        .collect()
+}
+
+fn active_toast_led_rgb_for(
+    config: &AppConfig,
+    edit_mac: [u8; 6],
+    snap: Option<&TelemetrySnapshot>,
+) -> [u8; 3] {
+    if let Some(rgb) = snap.and_then(|s| s.active_lightbar_rgb) {
+        return rgb;
+    }
+    let prof = config.settings_for(edit_mac);
+    if prof.override_lightbar {
+        return prof.lightbar_rgb;
+    }
+    [31, 92, 255]
+}
+
+fn build_tray_state_from(
+    engine: Option<&Engine>,
+    config: &AppConfig,
+    snapshots: &[TelemetrySnapshot],
+    selected_idx: usize,
+    hidhide_available: bool,
+    window_visible: bool,
+) -> TrayState {
+    let cloak_enabled = engine
+        .map(Engine::is_cloak_enabled)
+        .unwrap_or(config.cloak_physical);
+    let (battery_percent, battery_charging) =
+        match current_tray_battery_for(snapshots, selected_idx) {
+            Some((pct, chg)) => (Some(pct), chg),
+            None => (None, false),
+        };
+    let edit_mac = snapshots
+        .get(selected_idx)
+        .map(|s| s.mac_address)
+        .unwrap_or([0; 6]);
+    let connected_count = snapshots.iter().filter(|s| s.active).count();
+    TrayState {
+        window_visible,
+        emulation: config.settings_for(edit_mac).emulation,
+        cloak_enabled,
+        hidhide_available,
+        connected_count,
+        battery_percent,
+        battery_charging,
+        separate_battery_icon: config.separate_battery_tray_icon,
+    }
+}
+
+fn set_controller_profile_on(
+    config: &mut AppConfig,
+    snapshots: &[TelemetrySnapshot],
+    mac: [u8; 6],
+    name: Option<String>,
+) {
+    let key = mac_key(mac);
+    let connected = snapshots.iter().filter(|s| s.active).count();
+    match name {
+        None => {
+            config.controller_profiles.remove(&key);
+        }
+        Some(name)
+            if mac == [0; 6] || (connected <= 1 && config.pinned_profile(mac).is_none()) =>
+        {
+            config.active_profile = name;
+        }
+        Some(name) => {
+            config.controller_profiles.insert(key, name);
+        }
+    }
+}
+
+fn check_notifications_for(
+    config: &AppConfig,
+    snapshots: &[TelemetrySnapshot],
+    edit_mac: [u8; 6],
+    known_sessions: &mut HashMap<u64, KnownSessionInfo>,
+    low_battery_notified: &mut HashSet<u64>,
+    tray: Option<&SystemTray>,
+) {
+    let mut current: HashMap<u64, TelemetrySnapshot> = HashMap::new();
+    for &snap in snapshots {
+        if snap.session_id != 0 && snap.active {
+            current.insert(snap.session_id, snap);
+        }
+    }
+
+    let now = Instant::now();
+    let notify_all = config.notifications_enabled;
+    let notify_conn = notify_all && config.notify_connect_disconnect;
+    let notify_low = notify_all && config.notify_low_battery;
+    let use_custom_popup = config.custom_popup_notifications;
+    let appearance = config.controller_appearance;
+    let play_sound = config.popup_sound_enabled;
+    let sound_volume_percent = config.popup_volume_percent.min(100);
+    let scale_percent = config.popup_scale_percent.clamp(50, 200);
+
+    let mut pending_popups: Vec<ToastPayload> = Vec::new();
+
+    // Detect newly connected controllers. Wait briefly for the first battery
+    // reading from the HID input loop before firing the connect notification.
+    for (&sid, snap) in &current {
+        let info = known_sessions.entry(sid).or_insert(KnownSessionInfo {
+            is_edge: snap.is_edge,
+            transport: snap.transport,
+            mac_address: snap.mac_address,
+            first_seen: now,
+            connect_notified: !notify_conn,
+            connect_notified_at: None,
+        });
+        if snap.mac_address != [0; 6] {
+            info.mac_address = snap.mac_address;
+        }
+        if !info.connect_notified {
+            if !notify_conn {
+                info.connect_notified = true;
+            } else if snap.battery_status != BatteryStatus::Unknown
+                || now.saturating_duration_since(info.first_seen) >= CONNECT_NOTIFY_BATTERY_WAIT
+            {
+                info.connect_notified = true;
+                if use_custom_popup {
+                    info.connect_notified_at = Some(now);
+                    let batt_pct = if snap.battery_status == BatteryStatus::Unknown {
+                        None
+                    } else {
+                        Some(snap.battery_percent)
+                    };
+                    pending_popups.push(ToastPayload {
+                        is_edge: snap.is_edge,
+                        appearance,
+                        kind: ToastKind::Connected,
+                        transport: snap.transport,
+                        battery_percent: batt_pct,
+                        battery_status: snap.battery_status,
+                        led_rgb: active_toast_led_rgb_for(config, edit_mac, Some(snap)),
+                        play_sound,
+                        sound_volume_percent,
+                        scale_percent,
+                    });
+                } else if let Some(tray) = tray {
+                    let model = if snap.is_edge {
+                        "DualSense Edge"
+                    } else {
+                        "DualSense"
+                    };
+                    let body = format_connected_notification_body(
+                        snap.transport,
+                        snap.battery_percent,
+                        snap.battery_status,
+                    );
+                    tray.show_notification(format!("{model} Connected"), body, false);
+                }
+            }
+        }
+    }
+
+    // Detect disconnected controllers.
+    let removed: Vec<(u64, KnownSessionInfo)> = known_sessions
+        .iter()
+        .filter(|(sid, _)| !current.contains_key(sid))
+        .map(|(&sid, &info)| (sid, info))
+        .collect();
+    for (sid, info) in removed {
+        known_sessions.remove(&sid);
+        low_battery_notified.remove(&sid);
+        let handed_off = info.mac_address != [0; 6]
+            && current.values().any(|s| s.mac_address == info.mac_address);
+        if notify_conn && info.connect_notified && !handed_off {
+            if use_custom_popup {
+                pending_popups.push(ToastPayload {
+                    is_edge: info.is_edge,
+                    appearance,
+                    kind: ToastKind::Disconnected,
+                    transport: info.transport,
+                    battery_percent: None,
+                    battery_status: BatteryStatus::Unknown,
+                    led_rgb: active_toast_led_rgb_for(config, edit_mac, None),
+                    play_sound,
+                    sound_volume_percent,
+                    scale_percent,
+                });
+            } else if let Some(tray) = tray {
+                let model = if info.is_edge {
+                    "DualSense Edge"
+                } else {
+                    "DualSense"
+                };
+                let tr = match info.transport {
+                    Transport::Usb => "USB",
+                    Transport::Bluetooth => "Bluetooth",
+                };
+                tray.show_notification(format!("{model} Disconnected"), tr, false);
+            }
+        }
+    }
+
+    // Detect low battery transitions with 5% hysteresis.
+    let threshold = config.active_settings().low_battery_threshold.clamp(5, 50);
+    for (&sid, snap) in &current {
+        let is_low = snap.battery_status == BatteryStatus::Discharging
+            && snap.battery_percent > 0
+            && snap.battery_percent <= threshold;
+        let recovered = snap.battery_status != BatteryStatus::Discharging
+            || snap.battery_percent > threshold.saturating_add(5);
+        if recovered {
+            low_battery_notified.remove(&sid);
+        } else if is_low && !low_battery_notified.contains(&sid) {
+            if use_custom_popup
+                && known_sessions
+                    .get(&sid)
+                    .and_then(|info| info.connect_notified_at)
+                    .is_some_and(|t| {
+                        now.saturating_duration_since(t) < LOW_BATTERY_AFTER_CONNECT_DELAY
+                    })
+            {
+                continue;
+            }
+            low_battery_notified.insert(sid);
+            if notify_low {
+                if use_custom_popup {
+                    pending_popups.push(ToastPayload {
+                        is_edge: snap.is_edge,
+                        appearance,
+                        kind: ToastKind::LowBattery,
+                        transport: snap.transport,
+                        battery_percent: Some(snap.battery_percent),
+                        battery_status: snap.battery_status,
+                        led_rgb: [239, 68, 68],
+                        play_sound,
+                        sound_volume_percent,
+                        scale_percent,
+                    });
+                } else if let Some(tray) = tray {
+                    let model = if snap.is_edge {
+                        "DualSense Edge"
+                    } else {
+                        "DualSense"
+                    };
+                    tray.show_notification(
+                        format!("{model} Low Battery ({}%)", snap.battery_percent),
+                        "Connect USB to charge your controller",
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    for payload in pending_popups {
+        show_toast_popup(payload);
+    }
+}
+
+/// Persistent application state held while the main window is closed to the system tray
+/// (used on Linux for true close-to-tray and silent start-minimized, and to carry state
+/// into [`DsMasterView`] whenever a window opens).
+struct BackgroundStash {
+    engine: Option<Engine>,
+    engine_error: Option<String>,
+    vigem_available: bool,
+    hidhide_available: bool,
+    vds_available: bool,
+    config: AppConfig,
+    tray_tx: crossbeam_channel::Sender<TrayAction>,
+    tray: Option<SystemTray>,
+    last_topology_version: u64,
+    handles: Vec<Arc<SeqLock<TelemetrySnapshot>>>,
+    selected_idx: usize,
+    snapshots: Vec<TelemetrySnapshot>,
+    known_sessions: HashMap<u64, KnownSessionInfo>,
+    low_battery_notified: HashSet<u64>,
+    last_tray_digest: Vec<(u64, Option<u8>, bool)>,
+    page: ActivePage,
+    startup_update_checked: bool,
+    available_update: Option<ReleaseInfo>,
+    update_banner_dismissed: bool,
+    setup_banner_note: Option<String>,
+    dsx_import_offer: Option<std::path::PathBuf>,
+}
+
+impl BackgroundStash {
+    fn new(
+        engine: Result<Engine, String>,
+        vigem_available: bool,
+        hidhide_available: bool,
+        vds_available: bool,
+        config: AppConfig,
+        tray_tx: crossbeam_channel::Sender<TrayAction>,
+    ) -> Self {
+        let (engine, engine_error) = match engine {
+            Ok(e) => (Some(e), None),
+            Err(err) => (None, Some(err)),
+        };
+        let mut stash = Self {
+            engine,
+            engine_error,
+            vigem_available,
+            hidhide_available,
+            vds_available,
+            config,
+            tray_tx,
+            tray: None,
+            last_topology_version: 0,
+            handles: Vec::new(),
+            selected_idx: 0,
+            snapshots: Vec::new(),
+            known_sessions: HashMap::new(),
+            low_battery_notified: HashSet::new(),
+            last_tray_digest: Vec::new(),
+            page: ActivePage::QuickSettings,
+            startup_update_checked: false,
+            available_update: None,
+            update_banner_dismissed: false,
+            setup_banner_note: None,
+            dsx_import_offer: config_path()
+                .is_some_and(|p| !p.exists())
+                .then(crate::engine::dsx_import::find_savefile)
+                .flatten(),
+        };
+        stash.sync_from_engine();
+        stash.read_snapshots();
+        stash.seed_known_sessions();
+        stash.last_tray_digest = tray_battery_digest(&stash.snapshots);
+        stash
+    }
+
+    fn edit_mac(&self) -> [u8; 6] {
+        self.snapshots
+            .get(self.selected_idx)
+            .map(|s| s.mac_address)
+            .unwrap_or([0; 6])
+    }
+
+    fn sync_from_engine(&mut self) -> bool {
+        let Some(engine) = &self.engine else {
+            return false;
+        };
+        let ver = engine.topology_version();
+        if ver == self.last_topology_version {
+            return false;
+        }
+        self.last_topology_version = ver;
+        self.handles = engine.telemetry_handles();
+        if self.selected_idx >= self.handles.len() {
+            self.selected_idx = 0;
+        }
+        let engine_prof = engine.active_profile_name();
+        if self.config.active_profile != engine_prof {
+            self.config.active_profile = engine_prof;
+        }
+        true
+    }
+
+    fn read_snapshots(&mut self) {
+        self.snapshots.clear();
+        for handle in &self.handles {
+            self.snapshots.push(handle.read());
+        }
+    }
+
+    fn seed_known_sessions(&mut self) {
+        self.known_sessions.clear();
+        let now = Instant::now();
+        for snap in &self.snapshots {
+            if snap.session_id != 0 {
+                self.known_sessions.insert(
+                    snap.session_id,
+                    KnownSessionInfo {
+                        is_edge: snap.is_edge,
+                        transport: snap.transport,
+                        mac_address: snap.mac_address,
+                        first_seen: now,
+                        connect_notified: true,
+                        connect_notified_at: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn sync_tray_state(&mut self, window_visible: bool) {
+        let state = build_tray_state_from(
+            self.engine.as_ref(),
+            &self.config,
+            &self.snapshots,
+            self.selected_idx,
+            self.hidhide_available,
+            window_visible,
+        );
+        if let Some(tray) = &self.tray {
+            tray.update_state(state);
+        } else {
+            self.tray = SystemTray::start(self.tray_tx.clone(), state);
+        }
+    }
+
+    fn tick(&mut self) {
+        let mut eng_changed = self.sync_from_engine();
+        if eng_changed || !self.handles.is_empty() {
+            self.read_snapshots();
+            if self.snapshots.iter().any(|s| !s.active) {
+                if let Some(engine) = &self.engine {
+                    self.handles = engine.telemetry_handles();
+                    if self.selected_idx >= self.handles.len() {
+                        self.selected_idx = 0;
+                    }
+                    self.read_snapshots();
+                    eng_changed = true;
+                }
+            }
+        }
+        let edit_mac = self.edit_mac();
+        check_notifications_for(
+            &self.config,
+            &self.snapshots,
+            edit_mac,
+            &mut self.known_sessions,
+            &mut self.low_battery_notified,
+            self.tray.as_ref(),
+        );
+        let cur_digest = tray_battery_digest(&self.snapshots);
+        if eng_changed || cur_digest != self.last_tray_digest {
+            self.last_tray_digest = cur_digest;
+            self.sync_tray_state(false);
+        }
+    }
+
+    fn handle_background_tray_action(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::SetEmulation(mode) => {
+                let mac = self.edit_mac();
+                self.config.settings_mut_for(mac).emulation = mode;
+                if let Some(engine) = &self.engine {
+                    engine.apply_config(&self.config);
+                }
+                let _ = save_config(&self.config);
+                self.sync_tray_state(false);
+            }
+            TrayAction::SetControllerProfile { mac, profile } => {
+                set_controller_profile_on(&mut self.config, &self.snapshots, mac, profile);
+                if let Some(engine) = &self.engine {
+                    engine.apply_config(&self.config);
+                }
+                let _ = save_config(&self.config);
+                self.sync_tray_state(false);
+            }
+            TrayAction::DisconnectBluetooth(mac) => {
+                if let Some(engine) = &self.engine {
+                    let _ = engine.disconnect_bluetooth_mac(mac);
+                }
+            }
+            TrayAction::ShowWindow
+            | TrayAction::ToggleVisibility
+            | TrayAction::Quit
+            | TrayAction::OpenFlyout { .. } => {}
+        }
+    }
+
+    fn shutdown_all(&mut self) {
+        self.tray = None;
+        if let Some(mut engine) = self.engine.take() {
+            engine.shutdown();
+        }
+        #[cfg(target_os = "linux")]
+        crate::emu::audio_device::wait_for_teardown(Duration::from_secs(3));
+    }
+}
+
+impl Drop for BackgroundStash {
+    fn drop(&mut self) {
+        if self.engine.is_some() || self.tray.is_some() {
+            self.shutdown_all();
+        }
+    }
+}
+
+pub(super) struct FlyoutSnapshot {
+    pub controllers: Vec<TelemetrySnapshot>,
+    pub emulation: EmulationMode,
+    pub profiles: Vec<String>,
+    pub active_profile: String,
+    pub pinned_profiles: HashMap<[u8; 6], String>,
+    pub tx: crossbeam_channel::Sender<TrayAction>,
+    pub main: Option<gpui::WeakEntity<DsMasterView>>,
+}
+
+impl FlyoutSnapshot {
+    pub fn profile_for(&self, mac: [u8; 6]) -> (&str, bool) {
+        if mac != [0; 6]
+            && let Some(pinned) = self.pinned_profiles.get(&mac)
+        {
+            return (pinned.as_str(), true);
+        }
+        (self.active_profile.as_str(), false)
+    }
+}
+
+fn flyout_snapshot_from(
+    config: &AppConfig,
+    handles: &[Arc<SeqLock<TelemetrySnapshot>>],
+    selected_idx: usize,
+    tx: crossbeam_channel::Sender<TrayAction>,
+    main: Option<gpui::WeakEntity<DsMasterView>>,
+) -> FlyoutSnapshot {
+    let controllers: Vec<TelemetrySnapshot> = handles
+        .iter()
+        .map(|h| h.read())
+        .filter(|s| s.active)
+        .collect();
+    let edit_mac = controllers
+        .get(selected_idx)
+        .or_else(|| controllers.first())
+        .map(|s| s.mac_address)
+        .unwrap_or([0; 6]);
+    let mut pinned_profiles = HashMap::new();
+    for c in &controllers {
+        if let Some(p) = config.pinned_profile(c.mac_address) {
+            pinned_profiles.insert(c.mac_address, p.to_owned());
+        }
+    }
+    FlyoutSnapshot {
+        controllers,
+        emulation: config.settings_for(edit_mac).emulation,
+        profiles: config.profiles.iter().map(|p| p.name.clone()).collect(),
+        active_profile: config.active_profile.clone(),
+        pinned_profiles,
+        tx,
+        main,
+    }
+}
+
+pub(super) fn flyout_snapshot(cx: &App) -> Option<FlyoutSnapshot> {
+    let host = cx.try_global::<AppTrayHost>()?;
+    if let Some(win) = host.main_window {
+        let main_weak = win.entity(cx).ok().map(|e| e.downgrade());
+        if let Ok(snap) = win.read_with(cx, |view, _| {
+            flyout_snapshot_from(
+                &view.config,
+                &view.handles,
+                view.selected_idx,
+                view.tray_tx.clone(),
+                main_weak,
+            )
+        }) {
+            return Some(snap);
+        }
+    }
+    let stash = host.stash.as_ref()?;
+    Some(flyout_snapshot_from(
+        &stash.config,
+        &stash.handles,
+        stash.selected_idx,
+        stash.tray_tx.clone(),
+        None,
+    ))
+}
+
+struct AppTrayHost {
+    #[cfg(target_os = "linux")]
+    tray_tx: crossbeam_channel::Sender<TrayAction>,
+    main_window: Option<WindowHandle<DsMasterView>>,
+    flyout_window: Option<WindowHandle<tray_flyout::TrayFlyout>>,
+    stash: Option<BackgroundStash>,
+    _tray_task: Task<()>,
+    _bg_watch_task: Task<()>,
+    flyout_closed_at: Rc<Cell<Option<Instant>>>,
+}
+
+impl Global for AppTrayHost {}
+
+fn spawn_bg_watch_task(cx: &App) -> Task<()> {
+    cx.spawn(async move |cx: &mut AsyncApp| loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+        let keep_running = cx
+            .update(|cx| {
+                if !cx.has_global::<AppTrayHost>() {
+                    return false;
+                }
+                let host = cx.global_mut::<AppTrayHost>();
+                if let Some(stash) = host.stash.as_mut() {
+                    stash.tick();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !keep_running {
+            break;
+        }
+    })
+}
+
+fn open_main_window(stash: BackgroundStash, show: bool, cx: &mut App) {
+    let options = crate::main_window_options(show, cx);
+    let work_in_background = stash.config.work_in_background;
+    let Ok(handle) = cx.open_window(options, move |window, cx| {
+        let raw_hwnd = crate::native_window_id(window, cx);
+        crate::tray::apply_window_icon(raw_hwnd);
+        let window_ctl = WindowControlState {
+            raw_hwnd,
+            work_in_background: Arc::new(AtomicBool::new(work_in_background)),
+            window_hidden: Arc::new(AtomicBool::new(!show)),
+            force_quit: Arc::new(AtomicBool::new(false)),
+        };
+        let view = cx.new(|cx| DsMasterView::from_stash(stash, window_ctl, window, cx));
+        let view_for_close = view.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            view_for_close.update(cx, |v, cx| v.handle_close_request(window, cx))
+        });
+        view
+    }) else {
+        return;
+    };
+    cx.global_mut::<AppTrayHost>().main_window = Some(handle);
+    if show {
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+    }
+}
+
+fn dispatch_tray_action(action: TrayAction, cx: &mut App) {
+    if let TrayAction::OpenFlyout { x, y } = action {
+        let (existing_flyout, closed_at) = {
+            let Some(host) = cx.try_global::<AppTrayHost>() else {
+                return;
+            };
+            (host.flyout_window, Rc::clone(&host.flyout_closed_at))
+        };
+        if let Some(fw) = existing_flyout {
+            let closed = fw
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok();
+            if cx.has_global::<AppTrayHost>() {
+                cx.global_mut::<AppTrayHost>().flyout_window = None;
+            }
+            if closed {
+                closed_at.set(Some(Instant::now()));
+                return;
+            }
+        }
+        let controllers = flyout_snapshot(cx)
+            .map(|s| s.controllers.len())
+            .unwrap_or(0);
+        tray_flyout::toggle((x, y), controllers, &closed_at, cx);
+        return;
+    }
+
+    let win = cx
+        .try_global::<AppTrayHost>()
+        .and_then(|host| host.main_window);
+    if let Some(win) = win {
+        let delivered = win.update(cx, |view, window, cx| {
+            view.handle_tray_action(action.clone(), window, cx);
+        });
+        if delivered.is_ok() {
+            return;
+        }
+        if cx.has_global::<AppTrayHost>() {
+            cx.global_mut::<AppTrayHost>().main_window = None;
+        }
+    }
+
+    match action {
+        TrayAction::ShowWindow | TrayAction::ToggleVisibility => {
+            let stash = if cx.has_global::<AppTrayHost>() {
+                let host = cx.global_mut::<AppTrayHost>();
+                host._bg_watch_task = Task::ready(());
+                host.stash.take()
+            } else {
+                None
+            };
+            if let Some(stash) = stash {
+                open_main_window(stash, true, cx);
+            }
+        }
+        TrayAction::Quit => {
+            let stash = if cx.has_global::<AppTrayHost>() {
+                let host = cx.global_mut::<AppTrayHost>();
+                host._bg_watch_task = Task::ready(());
+                #[cfg(target_os = "linux")]
+                crate::tray::unregister_action_sender(&host.tray_tx);
+                host.stash.take()
+            } else {
+                None
+            };
+            if let Some(mut stash) = stash {
+                stash.shutdown_all();
+            }
+            cx.quit();
+        }
+        other => {
+            if cx.has_global::<AppTrayHost>() {
+                if let Some(stash) = cx.global_mut::<AppTrayHost>().stash.as_mut() {
+                    stash.handle_background_tray_action(other);
+                }
+            }
+        }
+    }
+}
+
+/// Application entry point invoked inside GPUI's `Application::run`.
+#[allow(clippy::too_many_arguments)]
+pub fn start_app(
+    engine_res: Result<Engine, String>,
+    vigem_available: bool,
+    hidhide_available: bool,
+    vds_available: bool,
+    initial_config: AppConfig,
+    start_hidden: bool,
+    cx: &mut App,
+) {
+    let (tray_tx, tray_rx) = crossbeam_channel::bounded::<TrayAction>(32);
+    #[cfg(target_os = "linux")]
+    crate::tray::register_action_sender(&tray_tx);
+
+    let mut stash = BackgroundStash::new(
+        engine_res,
+        vigem_available,
+        hidhide_available,
+        vds_available,
+        initial_config,
+        tray_tx.clone(),
+    );
+
+    // On Linux, start the tray first so `tray_host_available()` can check whether a tray host
+    // actually exists before deciding to start headlessly without creating any window.
+    let linux_start_hidden = if cfg!(target_os = "linux") && start_hidden {
+        stash.sync_tray_state(false);
+        native_window::tray_host_available()
+    } else {
+        false
+    };
+
+    let tray_task = cx.spawn(async move |cx: &mut AsyncApp| loop {
+        let rx_clone = tray_rx.clone();
+        let maybe_action = cx
+            .background_executor()
+            .spawn(async move { rx_clone.recv().ok() })
+            .await;
+        let Some(action) = maybe_action else {
+            break;
+        };
+        let res = cx.update(|cx| dispatch_tray_action(action, cx));
+        if res.is_err() {
+            break;
+        }
+    });
+
+    let bg_watch_task = if linux_start_hidden {
+        spawn_bg_watch_task(cx)
+    } else {
+        Task::ready(())
+    };
+
+    let (host_stash, open_stash) = if linux_start_hidden {
+        (Some(stash), None)
+    } else {
+        (None, Some(stash))
+    };
+
+    cx.set_global(AppTrayHost {
+        #[cfg(target_os = "linux")]
+        tray_tx,
+        main_window: None,
+        flyout_window: None,
+        stash: host_stash,
+        _tray_task: tray_task,
+        _bg_watch_task: bg_watch_task,
+        flyout_closed_at: Rc::default(),
+    });
+
+    if let Some(stash) = open_stash {
+        let show = if cfg!(target_os = "linux") {
+            true
+        } else {
+            !start_hidden
+        };
+        open_main_window(stash, show, cx);
+    }
+}
+
 pub struct DsMasterView {
     engine: Option<Engine>,
     engine_error: Option<String>,
@@ -688,15 +1504,17 @@ pub struct DsMasterView {
     snapshots: Vec<TelemetrySnapshot>,
     known_sessions: HashMap<u64, KnownSessionInfo>,
     low_battery_notified: HashSet<u64>,
-    last_tray_battery: Option<(u8, bool)>,
+    last_tray_digest: Vec<(u64, Option<u8>, bool)>,
     window_active: bool,
+    inactive_since: Option<Instant>,
+    released_while_inactive: bool,
+    stashed_to_tray: bool,
+    startup_update_checked: bool,
     last_rendered_digest: Option<UiVisibleDigest>,
     window_ctl: WindowControlState,
     run_at_startup: bool,
     tray_tx: crossbeam_channel::Sender<TrayAction>,
     tray: Option<SystemTray>,
-    /// When the tray flyout last closed (see `tray_flyout::toggle`).
-    flyout_closed_at: Rc<Cell<Option<Instant>>>,
     active_slider: Option<(ActiveSlider, f32, f32)>,
     slider_bounds: Rc<RefCell<[Bounds<Pixels>; SLIDER_SLOTS]>>,
     active_sv_pad: Option<(f32, f32, f32, f32)>,
@@ -716,28 +1534,38 @@ pub struct DsMasterView {
     titlebar_move_pending: bool,
     _window_activation_sub: Subscription,
     _watch_task: Task<()>,
-    _tray_task: Task<()>,
     _startup_update_task: Task<()>,
 }
 
 impl DsMasterView {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        engine: Result<Engine, String>,
-        vigem_available: bool,
-        hidhide_available: bool,
-        vds_available: bool,
-        config: AppConfig,
+    fn from_stash(
+        mut stash: BackgroundStash,
         window_ctl: WindowControlState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (engine, engine_error) = match engine {
-            Ok(e) => (Some(e), None),
-            Err(err) => (None, Some(err)),
-        };
+        let engine = stash.engine.take();
+        let engine_error = stash.engine_error.take();
+        let vigem_available = stash.vigem_available;
+        let hidhide_available = stash.hidhide_available;
+        let vds_available = stash.vds_available;
+        let config = std::mem::take(&mut stash.config);
+        let tray_tx = stash.tray_tx.clone();
+        let tray = stash.tray.take();
+        let last_topology_version = stash.last_topology_version;
+        let handles = std::mem::take(&mut stash.handles);
+        let selected_idx = stash.selected_idx;
+        let snapshots = std::mem::take(&mut stash.snapshots);
+        let known_sessions = std::mem::take(&mut stash.known_sessions);
+        let low_battery_notified = std::mem::take(&mut stash.low_battery_notified);
+        let last_tray_digest = std::mem::take(&mut stash.last_tray_digest);
+        let page = stash.page;
+        let startup_update_checked = stash.startup_update_checked;
+        let available_update = stash.available_update.take();
+        let update_banner_dismissed = stash.update_banner_dismissed;
+        let setup_banner_note = stash.setup_banner_note.take();
+        let dsx_import_offer = stash.dsx_import_offer.take();
 
-        let (tray_tx, tray_rx) = crossbeam_channel::bounded::<TrayAction>(16);
         let run_at_startup = is_run_at_startup_enabled();
         let init_rgb = config.active_settings().lightbar_rgb;
         let (init_h, init_s, init_v) = rgb_to_hsv(init_rgb);
@@ -749,6 +1577,12 @@ impl DsMasterView {
 
         let window_activation_sub = cx.observe_window_activation(window, |view, window, cx| {
             view.window_active = window.is_window_active();
+            if view.window_active {
+                view.inactive_since = None;
+                view.released_while_inactive = false;
+            } else if view.inactive_since.is_none() {
+                view.inactive_since = Some(Instant::now());
+            }
             // Linux can minimize to the taskbar when hiding to the tray is unavailable.
             // Restoring it there must also update the tray menu.
             if cfg!(target_os = "linux")
@@ -778,21 +1612,18 @@ impl DsMasterView {
             last_install_phase: None,
             update_check: None,
             update_check_manual: false,
-            available_update: None,
-            update_banner_dismissed: false,
+            available_update,
+            update_banner_dismissed,
             update_install: None,
             last_update_phase: None,
             update_status_text: None,
-            setup_banner_note: None,
-            dsx_import_offer: config_path()
-                .is_some_and(|p| !p.exists())
-                .then(crate::engine::dsx_import::find_savefile)
-                .flatten(),
+            setup_banner_note,
+            dsx_import_offer,
             #[cfg(target_os = "linux")]
             mic_meter: None,
             config,
-            page: ActivePage::QuickSettings,
-            shown_page: ActivePage::QuickSettings,
+            page,
+            shown_page: page,
             page_transition: None,
             show_raw_sticks: false,
             selected_remap_src: None,
@@ -805,20 +1636,23 @@ impl DsMasterView {
             app_icons: RefCell::default(),
             recording_hotkey: None,
             macro_step_delay_ms: 50,
-            last_topology_version: 0,
-            handles: Vec::new(),
-            selected_idx: 0,
-            snapshots: Vec::new(),
-            known_sessions: HashMap::new(),
-            low_battery_notified: HashSet::new(),
-            last_tray_battery: None,
+            last_topology_version,
+            handles,
+            selected_idx,
+            snapshots,
+            known_sessions,
+            low_battery_notified,
+            last_tray_digest,
             window_active: initial_window_active,
+            inactive_since: (!initial_window_active).then(Instant::now),
+            released_while_inactive: false,
+            stashed_to_tray: false,
+            startup_update_checked,
             last_rendered_digest: None,
             window_ctl,
             run_at_startup,
             tray_tx,
-            tray: None,
-            flyout_closed_at: Rc::default(),
+            tray,
             active_slider: None,
             slider_bounds: Rc::new(RefCell::new([Bounds::default(); SLIDER_SLOTS])),
             active_sv_pad: None,
@@ -834,12 +1668,14 @@ impl DsMasterView {
             titlebar_move_pending: false,
             _window_activation_sub: window_activation_sub,
             _watch_task: Task::ready(()),
-            _tray_task: Task::ready(()),
             _startup_update_task: Task::ready(()),
         };
         this.sync_from_engine();
         this.read_snapshots();
-        this.seed_known_sessions();
+        if this.known_sessions.is_empty() {
+            this.seed_known_sessions();
+        }
+        this.last_tray_digest = tray_battery_digest(&this.snapshots);
         this.sync_tray_state();
 
         this._watch_task = cx.spawn(async move |weak_this, cx| {
@@ -873,10 +1709,23 @@ impl DsMasterView {
                     let turbo_capture_changed = view.poll_turbo_button_capture(cx);
                     let _ = view.sync_mic_meter();
                     view.check_notifications(cx);
-                    let cur_tray_batt = view.current_tray_battery();
-                    if eng_changed || cur_tray_batt != view.last_tray_battery {
-                        view.last_tray_battery = cur_tray_batt;
+                    let cur_tray_digest = tray_battery_digest(&view.snapshots);
+                    if eng_changed || cur_tray_digest != view.last_tray_digest {
+                        view.last_tray_digest = cur_tray_digest;
                         view.sync_tray_state();
+                    }
+                    // On Wayland, minimizing a window leaves no minimized-state signal, only focus
+                    // loss; release the 3D gyro renderer once inactive for a few seconds.
+                    #[cfg(target_os = "linux")]
+                    if view.window_ctl.raw_hwnd == 0
+                        && !view.window_active
+                        && !view.released_while_inactive
+                        && view
+                            .inactive_since
+                            .is_some_and(|t| t.elapsed() >= WAYLAND_INACTIVE_RELEASE_AFTER)
+                    {
+                        gyro_view::release();
+                        view.released_while_inactive = true;
                     }
                     let hidden = view.is_window_minimized_or_hidden();
                     let telemetry_changed = if hidden {
@@ -918,7 +1767,8 @@ impl DsMasterView {
             }
         });
 
-        if this.config.auto_check_updates {
+        if this.config.auto_check_updates && !this.startup_update_checked {
+            this.startup_update_checked = true;
             this._startup_update_task = cx.spawn(async move |weak_this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_secs(3))
@@ -930,25 +1780,6 @@ impl DsMasterView {
                 });
             });
         }
-
-        this._tray_task = cx.spawn_in(window, async move |weak_this, cx| {
-            loop {
-                let rx_clone = tray_rx.clone();
-                let maybe_action = cx
-                    .background_executor()
-                    .spawn(async move { rx_clone.recv().ok() })
-                    .await;
-                let Some(action) = maybe_action else {
-                    break;
-                };
-                let res = weak_this.update_in(cx, |view, window, cx| {
-                    view.handle_tray_action(action, window, cx);
-                });
-                if res.is_err() {
-                    break;
-                }
-            }
-        });
 
         this
     }
@@ -1112,10 +1943,24 @@ impl DsMasterView {
             cx.notify();
             return;
         }
+        if cfg!(target_os = "linux")
+            && self.recording_hotkey.is_none()
+            && ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+            && !ev.keystroke.modifiers.shift
+            && ev.keystroke.key.eq_ignore_ascii_case("q")
+        {
+            cx.stop_propagation();
+            self.quit_app(cx);
+            return;
+        }
         if !KEY_EVENT_HOTKEY_RECORDING || self.recording_hotkey.is_none() {
             return;
         }
-        let Some(res) = vk_map::recorded_hotkey_from_keystroke(&ev.keystroke) else {
+        let Some(res) = vk_map::recorded_hotkey_from_event(
+            &ev.keystroke,
+            gpui::linux_last_evdev_keycode(),
+        ) else {
             return;
         };
         cx.stop_propagation();
@@ -1216,14 +2061,7 @@ impl DsMasterView {
     }
 
     fn active_toast_led_rgb(&self, snap: Option<&TelemetrySnapshot>) -> [u8; 3] {
-        if let Some(rgb) = snap.and_then(|s| s.active_lightbar_rgb) {
-            return rgb;
-        }
-        let prof = self.config.settings_for(self.edit_mac());
-        if prof.override_lightbar {
-            return prof.lightbar_rgb;
-        }
-        [31, 92, 255]
+        active_toast_led_rgb_for(&self.config, self.edit_mac(), snap)
     }
 
     fn sample_toast_payload(&self, play_sound: bool) -> ToastPayload {
@@ -1252,185 +2090,16 @@ impl DsMasterView {
         show_toast_popup(payload);
     }
 
-    fn check_notifications(&mut self, cx: &mut Context<Self>) {
-        let mut current: HashMap<u64, TelemetrySnapshot> = HashMap::new();
-        for &snap in &self.snapshots {
-            if snap.session_id != 0 && snap.active {
-                current.insert(snap.session_id, snap);
-            }
-        }
-
-        let now = Instant::now();
-        let notify_all = self.config.notifications_enabled;
-        let notify_conn = notify_all && self.config.notify_connect_disconnect;
-        let notify_low = notify_all && self.config.notify_low_battery;
-        let use_custom_popup = self.config.custom_popup_notifications;
-        let appearance = self.config.controller_appearance;
-        let play_sound = self.config.popup_sound_enabled;
-        let sound_volume_percent = self.config.popup_volume_percent.min(100);
-        let scale_percent = self.config.popup_scale_percent.clamp(50, 200);
-
-        let mut pending_popups: Vec<ToastPayload> = Vec::new();
-
-        // Detect newly connected controllers. Wait briefly for the first battery
-        // reading from the HID input loop before firing the connect notification.
-        for (&sid, snap) in &current {
-            let info = self.known_sessions.entry(sid).or_insert(KnownSessionInfo {
-                is_edge: snap.is_edge,
-                transport: snap.transport,
-                mac_address: snap.mac_address,
-                first_seen: now,
-                connect_notified: !notify_conn,
-                connect_notified_at: None,
-            });
-            if snap.mac_address != [0; 6] {
-                info.mac_address = snap.mac_address;
-            }
-            if !info.connect_notified {
-                if !notify_conn {
-                    info.connect_notified = true;
-                } else if snap.battery_status != BatteryStatus::Unknown
-                    || now.saturating_duration_since(info.first_seen)
-                        >= CONNECT_NOTIFY_BATTERY_WAIT
-                {
-                    info.connect_notified = true;
-                    if use_custom_popup {
-                        info.connect_notified_at = Some(now);
-                        let batt_pct = if snap.battery_status == BatteryStatus::Unknown {
-                            None
-                        } else {
-                            Some(snap.battery_percent)
-                        };
-                        pending_popups.push(ToastPayload {
-                            is_edge: snap.is_edge,
-                            appearance,
-                            kind: ToastKind::Connected,
-                            transport: snap.transport,
-                            battery_percent: batt_pct,
-                            battery_status: snap.battery_status,
-                            led_rgb: self.active_toast_led_rgb(Some(snap)),
-                            play_sound,
-                            sound_volume_percent,
-                            scale_percent,
-                        });
-                    } else if let Some(tray) = &self.tray {
-                        let model = if snap.is_edge {
-                            "DualSense Edge"
-                        } else {
-                            "DualSense"
-                        };
-                        let body = format_connected_notification_body(
-                            snap.transport,
-                            snap.battery_percent,
-                            snap.battery_status,
-                        );
-                        tray.show_notification(format!("{model} Connected"), body, false);
-                    }
-                }
-            }
-        }
-
-        // Detect disconnected controllers.
-        let removed: Vec<(u64, KnownSessionInfo)> = self
-            .known_sessions
-            .iter()
-            .filter(|(sid, _)| !current.contains_key(sid))
-            .map(|(&sid, &info)| (sid, info))
-            .collect();
-        for (sid, info) in removed {
-            self.known_sessions.remove(&sid);
-            self.low_battery_notified.remove(&sid);
-            let handed_off = info.mac_address != [0; 6]
-                && current.values().any(|s| s.mac_address == info.mac_address);
-            if notify_conn && info.connect_notified && !handed_off {
-                if use_custom_popup {
-                    pending_popups.push(ToastPayload {
-                        is_edge: info.is_edge,
-                        appearance,
-                        kind: ToastKind::Disconnected,
-                        transport: info.transport,
-                        battery_percent: None,
-                        battery_status: BatteryStatus::Unknown,
-                        led_rgb: self.active_toast_led_rgb(None),
-                        play_sound,
-                        sound_volume_percent,
-                        scale_percent,
-                    });
-                } else if let Some(tray) = &self.tray {
-                    let model = if info.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
-                    let tr = match info.transport {
-                        Transport::Usb => "USB",
-                        Transport::Bluetooth => "Bluetooth",
-                    };
-                    tray.show_notification(format!("{model} Disconnected"), tr, false);
-                }
-            }
-        }
-
-        // Detect low battery transitions with 5% hysteresis.
-        let threshold = self
-            .config
-            .active_settings()
-            .low_battery_threshold
-            .clamp(5, 50);
-        for (&sid, snap) in &current {
-            let is_low = snap.battery_status == BatteryStatus::Discharging
-                && snap.battery_percent > 0
-                && snap.battery_percent <= threshold;
-            let recovered = snap.battery_status != BatteryStatus::Discharging
-                || snap.battery_percent > threshold.saturating_add(5);
-            if recovered {
-                self.low_battery_notified.remove(&sid);
-            } else if is_low && !self.low_battery_notified.contains(&sid) {
-                if use_custom_popup
-                    && self
-                        .known_sessions
-                        .get(&sid)
-                        .and_then(|info| info.connect_notified_at)
-                        .is_some_and(|t| {
-                            now.saturating_duration_since(t) < LOW_BATTERY_AFTER_CONNECT_DELAY
-                        })
-                {
-                    continue;
-                }
-                self.low_battery_notified.insert(sid);
-                if notify_low {
-                    if use_custom_popup {
-                        pending_popups.push(ToastPayload {
-                            is_edge: snap.is_edge,
-                            appearance,
-                            kind: ToastKind::LowBattery,
-                            transport: snap.transport,
-                            battery_percent: Some(snap.battery_percent),
-                            battery_status: snap.battery_status,
-                            led_rgb: [239, 68, 68],
-                            play_sound,
-                            sound_volume_percent,
-                            scale_percent,
-                        });
-                    } else if let Some(tray) = &self.tray {
-                        let model = if snap.is_edge {
-                            "DualSense Edge"
-                        } else {
-                            "DualSense"
-                        };
-                        tray.show_notification(
-                            format!("{model} Low Battery ({}%)", snap.battery_percent),
-                            "Connect USB to charge your controller",
-                            true,
-                        );
-                    }
-                }
-            }
-        }
-
-        for payload in pending_popups {
-            self.show_connection_popup(payload, cx);
-        }
+    fn check_notifications(&mut self, _cx: &mut Context<Self>) {
+        let edit_mac = self.edit_mac();
+        check_notifications_for(
+            &self.config,
+            &self.snapshots,
+            edit_mac,
+            &mut self.known_sessions,
+            &mut self.low_battery_notified,
+            self.tray.as_ref(),
+        );
     }
 
     fn set_status_notice(&mut self, msg: impl Into<String>, ttl: Option<Duration>) {
@@ -1506,38 +2175,15 @@ impl DsMasterView {
         cx.notify();
     }
 
-    fn current_tray_battery(&self) -> Option<(u8, bool)> {
-        let snap = self.selected_snapshot().or_else(|| self.snapshots.first())?;
-        if snap.battery_status == BatteryStatus::Unknown {
-            return None;
-        }
-        Some((
-            snap.battery_percent,
-            snap.battery_status == BatteryStatus::Charging,
-        ))
-    }
-
     fn build_tray_state(&self) -> TrayState {
-        let cloak_enabled = self
-            .engine
-            .as_ref()
-            .map(Engine::is_cloak_enabled)
-            .unwrap_or(self.config.cloak_physical);
-        let (battery_percent, battery_charging) = match self.current_tray_battery() {
-            Some((pct, chg)) => (Some(pct), chg),
-            None => (None, false),
-        };
-        let connected_count = self.snapshots.iter().filter(|s| s.active).count();
-        TrayState {
-            window_visible: !self.window_ctl.window_hidden.load(Ordering::Acquire),
-            emulation: self.config.settings_for(self.edit_mac()).emulation,
-            cloak_enabled,
-            hidhide_available: self.hidhide_available,
-            connected_count,
-            battery_percent,
-            battery_charging,
-            separate_battery_icon: self.config.separate_battery_tray_icon,
-        }
+        build_tray_state_from(
+            self.engine.as_ref(),
+            &self.config,
+            &self.snapshots,
+            self.selected_idx,
+            self.hidhide_available,
+            !self.window_ctl.window_hidden.load(Ordering::Acquire),
+        )
     }
 
     fn sync_tray_state(&mut self) {
@@ -1559,23 +2205,87 @@ impl DsMasterView {
         native_window::is_minimized_or_hidden(self.window_ctl.raw_hwnd)
     }
 
-    /// Hides the main window to the tray. Where the platform cannot hide a window natively
-    /// (Wayland), or no tray host exists to bring it back, the window is minimized instead so
-    /// it always stays reachable from the taskbar / dock.
-    pub fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Transfers the engine, tray and session tracking into [`AppTrayHost`] so the main
+    /// window can be truly closed/destroyed on Linux while DSMaster keeps running in the tray.
+    #[cfg(target_os = "linux")]
+    fn stash_to_background(&mut self, cx: &mut Context<Self>) {
+        if self.stashed_to_tray {
+            return;
+        }
+        self.stashed_to_tray = true;
         self.window_ctl.window_hidden.store(true, Ordering::Release);
+        gyro_view::release();
+        self.mic_meter = None;
+
+        let mut stash = BackgroundStash {
+            engine: self.engine.take(),
+            engine_error: self.engine_error.take(),
+            vigem_available: self.vigem_available,
+            hidhide_available: self.hidhide_available,
+            vds_available: self.vds_available,
+            config: std::mem::take(&mut self.config),
+            tray_tx: self.tray_tx.clone(),
+            tray: self.tray.take(),
+            last_topology_version: self.last_topology_version,
+            handles: std::mem::take(&mut self.handles),
+            selected_idx: self.selected_idx,
+            snapshots: std::mem::take(&mut self.snapshots),
+            known_sessions: std::mem::take(&mut self.known_sessions),
+            low_battery_notified: std::mem::take(&mut self.low_battery_notified),
+            last_tray_digest: std::mem::take(&mut self.last_tray_digest),
+            page: self.page,
+            startup_update_checked: self.startup_update_checked,
+            available_update: self.available_update.take(),
+            update_banner_dismissed: self.update_banner_dismissed,
+            setup_banner_note: self.setup_banner_note.take(),
+            dsx_import_offer: self.dsx_import_offer.take(),
+        };
+        stash.sync_tray_state(false);
+        let bg_task = spawn_bg_watch_task(cx);
+        let host = cx.global_mut::<AppTrayHost>();
+        host.main_window = None;
+        host.stash = Some(stash);
+        host._bg_watch_task = bg_task;
+    }
+
+    /// Hides the main window to the tray.
+    ///
+    /// On Linux, when a tray host is available, the main window is truly closed and destroyed
+    /// (freeing its Wayland surface / X11 window and GPU buffers) while the engine and tray
+    /// continue running in [`AppTrayHost`]. Without a tray host, the window is minimized so it
+    /// remains reachable from the taskbar / dock.
+    pub fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Make sure the tray exists before deciding whether hiding is recoverable.
         self.sync_tray_state();
-        let hidden =
-            native_window::tray_host_available() && native_window::hide(self.window_ctl.raw_hwnd);
-        if !hidden {
-            window.minimize_window();
+        #[cfg(target_os = "linux")]
+        {
+            if native_window::tray_host_available() {
+                self.stash_to_background(cx);
+                window.remove_window();
+            } else {
+                self.set_status_notice(
+                    "No system tray detected — window minimized instead",
+                    Some(NOTICE_TTL),
+                );
+                window.minimize_window();
+                gyro_view::release();
+                cx.notify();
+            }
         }
-        // Nothing draws the 3D controller in the tray; give its memory back.
-        gyro_view::release();
-        self.sync_mic_meter();
-        self.sync_tray_state();
-        cx.notify();
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.window_ctl.window_hidden.store(true, Ordering::Release);
+            let hidden = native_window::tray_host_available()
+                && native_window::hide(self.window_ctl.raw_hwnd);
+            if !hidden {
+                window.minimize_window();
+            }
+            // Nothing draws the 3D controller in the tray; give its memory back.
+            gyro_view::release();
+            self.sync_mic_meter();
+            self.sync_tray_state();
+            cx.notify();
+        }
     }
 
     pub fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1589,21 +2299,37 @@ impl DsMasterView {
     }
 
     /// Handles a request to close the main window (title bar close button, Alt+F4, compositor
-    /// close). With "Work in background" enabled the window is hidden to the tray instead.
-    /// Returns `true` when the window should really close; the engine is already shut down
-    /// by then.
+    /// close). With "Work in background" enabled and a tray host present, hides to the tray;
+    /// otherwise quits the app cleanly.
     pub fn handle_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let bg = self.window_ctl.work_in_background.load(Ordering::Acquire);
         let quitting = self.window_ctl.force_quit.load(Ordering::Acquire);
-        if bg && !quitting {
-            self.hide_to_tray(window, cx);
-            false
-        } else {
-            self.shutdown_all();
-            if QUIT_ON_MAIN_WINDOW_CLOSE {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window;
+            if bg && !quitting && native_window::tray_host_available() {
+                self.stash_to_background(cx);
+                true
+            } else {
+                self.window_ctl.force_quit.store(true, Ordering::Release);
+                self.shutdown_all();
+                crate::tray::unregister_action_sender(&self.tray_tx);
                 cx.quit();
+                true
             }
-            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if bg && !quitting {
+                self.hide_to_tray(window, cx);
+                false
+            } else {
+                self.shutdown_all();
+                if QUIT_ON_MAIN_WINDOW_CLOSE {
+                    cx.quit();
+                }
+                true
+            }
         }
     }
 
@@ -1625,6 +2351,8 @@ impl DsMasterView {
     fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.window_ctl.force_quit.store(true, Ordering::Release);
         self.shutdown_all();
+        #[cfg(target_os = "linux")]
+        crate::tray::unregister_action_sender(&self.tray_tx);
         cx.quit();
     }
 
@@ -1646,13 +2374,27 @@ impl DsMasterView {
             TrayAction::SetEmulation(mode) => {
                 self.set_emulation_mode(mode, cx);
             }
-            TrayAction::ToggleCloak => self.toggle_cloak(cx),
-            TrayAction::Quit => self.quit_app(cx),
-            TrayAction::OpenFlyout { x, y } => {
-                let closed_at = Rc::clone(&self.flyout_closed_at);
-                let controllers = self.snapshots.iter().filter(|s| s.active).count();
-                tray_flyout::toggle((x, y), controllers, &closed_at, cx);
+            TrayAction::SetControllerProfile { mac, profile } => {
+                self.set_controller_profile(mac, profile);
+                self.commit_config(cx);
             }
+            TrayAction::DisconnectBluetooth(mac) => {
+                if let Some(engine) = &self.engine {
+                    match engine.disconnect_bluetooth_mac(mac) {
+                        Ok(()) => self.set_status_notice(
+                            "Bluetooth controller disconnected",
+                            Some(NOTICE_TTL),
+                        ),
+                        Err(e) => self.set_status_notice(
+                            format!("Bluetooth disconnect failed: {e}"),
+                            Some(NOTICE_ERROR_TTL),
+                        ),
+                    }
+                    cx.notify();
+                }
+            }
+            TrayAction::Quit => self.quit_app(cx),
+            TrayAction::OpenFlyout { .. } => {}
         }
     }
 
@@ -2029,22 +2771,7 @@ impl DsMasterView {
     /// connected controller, when not pinned, just switches the active profile; otherwise
     /// the controller gets its own pin so the others keep theirs.
     pub(crate) fn set_controller_profile(&mut self, mac: [u8; 6], name: Option<String>) {
-        let key = mac_key(mac);
-        let connected = self.snapshots.iter().filter(|s| s.active).count();
-        match name {
-            None => {
-                self.config.controller_profiles.remove(&key);
-            }
-            Some(name)
-                if mac == [0; 6]
-                    || (connected <= 1 && self.config.pinned_profile(mac).is_none()) =>
-            {
-                self.config.active_profile = name;
-            }
-            Some(name) => {
-                self.config.controller_profiles.insert(key, name);
-            }
-        }
+        set_controller_profile_on(&mut self.config, &self.snapshots, mac, name);
         self.sync_picker_hsv();
     }
 
@@ -2703,7 +3430,9 @@ impl DsMasterView {
                     }
                 })
                 .on_mouse_down(MouseButton::Right, |ev: &MouseDownEvent, window, _| {
-                    window.show_window_menu(ev.position);
+                    if window.window_controls().window_menu {
+                        window.show_window_menu(ev.position);
+                    }
                 });
         }
 
@@ -7498,8 +8227,25 @@ impl DsMasterView {
             "None detected".to_owned()
         };
 
+        let no_tray_host = cfg!(target_os = "linux") && !native_window::tray_host_available();
         let startup_card = section_card("Startup & tray")
             .flex_1()
+            .when(no_tray_host, |card| {
+                card.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(color(WARN_SURFACE))
+                        .border_1()
+                        .border_color(color(WARN_BORDER))
+                        .text_xs()
+                        .text_color(color(WARN))
+                        .child(
+                            "No system tray detected in this session. Closing the window will quit DSMaster instead of hiding to the tray.",
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -8470,7 +9216,9 @@ impl DsMasterView {
 
 impl Drop for DsMasterView {
     fn drop(&mut self) {
-        self.shutdown_all();
+        if !self.stashed_to_tray {
+            self.shutdown_all();
+        }
     }
 }
 

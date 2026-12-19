@@ -305,10 +305,22 @@ pub fn open_config_dir() -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
+    let mut child = std::process::Command::new(opener)
         .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    // Reap the launcher process on a background thread so `xdg-open` never becomes a zombie.
+    #[cfg(unix)]
+    let _ = std::thread::Builder::new()
+        .name("ds-open-dir".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    #[cfg(not(unix))]
+    let _ = &mut child;
     Ok(())
 }
 

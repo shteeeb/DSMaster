@@ -156,6 +156,157 @@ fn char_to_vk(c: char) -> Option<(u16, u8)> {
     None
 }
 
+/// Maps a Linux evdev key code (`linux/input-event-codes.h`, as delivered by Wayland
+/// `wl_keyboard::Key` or X11 `keycode - 8`) directly to a Windows virtual-key code.
+///
+/// This is layout-independent (physical key position, matching Windows scan codes and
+/// DSMaster's Linux uinput `vk_to_evdev` injector), so non-US keyboard layouts (Turkish Q/F,
+/// German QWERTZ, French AZERTY, Cyrillic, etc.) and keypad digits (`KEY_KP0`–`KEY_KP9`)
+/// record and replay accurately. Returns `None` for modifiers, `KEY_ESC` (handled as cancel),
+/// and unmapped keys.
+pub fn evdev_to_vk(code: u32) -> Option<u16> {
+    let vk = match code {
+        // Digits 1..9, 0
+        2..=10 => 0x31 + (code as u16 - 2),
+        11 => 0x30,
+        12 => 0xBD, // KEY_MINUS
+        13 => 0xBB, // KEY_EQUAL
+        14 => 0x08, // KEY_BACKSPACE
+        15 => 0x09, // KEY_TAB
+        // Top letter row (QWERTY physical positions)
+        16 => 0x51, // Q
+        17 => 0x57, // W
+        18 => 0x45, // E
+        19 => 0x52, // R
+        20 => 0x54, // T
+        21 => 0x59, // Y
+        22 => 0x55, // U
+        23 => 0x49, // I
+        24 => 0x4F, // O
+        25 => 0x50, // P
+        26 => 0xDB, // KEY_LEFTBRACE
+        27 => 0xDD, // KEY_RIGHTBRACE
+        28 => 0x0D, // KEY_ENTER
+        // Middle letter row
+        30 => 0x41, // A
+        31 => 0x53, // S
+        32 => 0x44, // D
+        33 => 0x46, // F
+        34 => 0x47, // G
+        35 => 0x48, // H
+        36 => 0x4A, // J
+        37 => 0x4B, // K
+        38 => 0x4C, // L
+        39 => 0xBA, // KEY_SEMICOLON
+        40 => 0xDE, // KEY_APOSTROPHE
+        41 => 0xC0, // KEY_GRAVE
+        43 => 0xDC, // KEY_BACKSLASH
+        // Bottom letter row
+        44 => 0x5A, // Z
+        45 => 0x58, // X
+        46 => 0x43, // C
+        47 => 0x56, // V
+        48 => 0x42, // B
+        49 => 0x4E, // N
+        50 => 0x4D, // M
+        51 => 0xBC, // KEY_COMMA
+        52 => 0xBE, // KEY_DOT
+        53 => 0xBF, // KEY_SLASH
+        55 => 0x6A, // KEY_KPASTERISK
+        57 => 0x20, // KEY_SPACE
+        58 => 0x14, // KEY_CAPSLOCK
+        59..=68 => 0x70 + (code as u16 - 59), // F1..F10
+        69 => 0x90, // KEY_NUMLOCK
+        70 => 0x91, // KEY_SCROLLLOCK
+        // Keypad
+        71 => 0x67, // KP7
+        72 => 0x68, // KP8
+        73 => 0x69, // KP9
+        74 => 0x6D, // KPMINUS
+        75 => 0x64, // KP4
+        76 => 0x65, // KP5
+        77 => 0x66, // KP6
+        78 => 0x6B, // KPPLUS
+        79 => 0x61, // KP1
+        80 => 0x62, // KP2
+        81 => 0x63, // KP3
+        82 => 0x60, // KP0
+        83 => 0x6E, // KPDOT
+        86 => 0xE2, // KEY_102ND (ISO <>)
+        87 => 0x7A, // F11
+        88 => 0x7B, // F12
+        92 => 0x1C, // KEY_HENKAN
+        94 => 0x1D, // KEY_MUHENKAN
+        96 => 0x0D, // KEY_KPENTER
+        98 => 0x6F, // KEY_KPSLASH
+        99 => 0x2C, // KEY_SYSRQ (Print Screen)
+        102 => 0x24, // KEY_HOME
+        103 => 0x26, // KEY_UP
+        104 => 0x21, // KEY_PAGEUP
+        105 => 0x25, // KEY_LEFT
+        106 => 0x27, // KEY_RIGHT
+        107 => 0x23, // KEY_END
+        108 => 0x28, // KEY_DOWN
+        109 => 0x22, // KEY_PAGEDOWN
+        110 => 0x2D, // KEY_INSERT
+        111 => 0x2E, // KEY_DELETE
+        113 => 0xAD, // KEY_MUTE
+        114 => 0xAE, // KEY_VOLUMEDOWN
+        115 => 0xAF, // KEY_VOLUMEUP
+        119 => 0x13, // KEY_PAUSE
+        121 => 0x6C, // KEY_KPCOMMA
+        122 => 0x15, // KEY_HANGEUL
+        123 => 0x19, // KEY_HANJA
+        128 => 0xA9, // KEY_STOP
+        138 => 0x2F, // KEY_HELP
+        140 => 0xB7, // KEY_CALC
+        142 => 0x5F, // KEY_SLEEP
+        144 => 0xB6, // KEY_FILE
+        155 => 0xB4, // KEY_MAIL
+        156 => 0xAB, // KEY_BOOKMARKS
+        158 => 0xA6, // KEY_BACK
+        159 => 0xA7, // KEY_FORWARD
+        163 => 0xB0, // KEY_NEXTSONG
+        164 => 0xB3, // KEY_PLAYPAUSE
+        165 => 0xB1, // KEY_PREVIOUSSONG
+        166 => 0xB2, // KEY_STOPCD
+        171 => 0xB5, // KEY_CONFIG
+        172 => 0xAC, // KEY_HOMEPAGE
+        173 => 0xA8, // KEY_REFRESH
+        183..=194 => 0x7C + (code as u16 - 183), // F13..F24
+        210 => 0x2A, // KEY_PRINT
+        217 => 0xAA, // KEY_SEARCH
+        0x161 => 0x29, // KEY_SELECT
+        0x163 => 0x0C, // KEY_CLEAR
+        _ => return None,
+    };
+    Some(vk)
+}
+
+fn is_evdev_modifier(code: u32) -> bool {
+    matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
+}
+
+/// Interprets a key-down event using the raw Linux evdev keycode when available, falling
+/// back to GPUI's key-name mapping when `evdev_code == 0`.
+pub fn recorded_hotkey_from_event(
+    keystroke: &Keystroke,
+    evdev_code: u32,
+) -> Option<Result<(u16, u8), ()>> {
+    if evdev_code == 1 || keystroke.key.eq_ignore_ascii_case("escape") {
+        return Some(Err(()));
+    }
+    if evdev_code != 0 {
+        if is_evdev_modifier(evdev_code) {
+            return None;
+        }
+        if let Some(vk) = evdev_to_vk(evdev_code) {
+            return Some(Ok((vk, modifier_flags(&keystroke.modifiers))));
+        }
+    }
+    recorded_hotkey_from_keystroke(keystroke)
+}
+
 /// Interprets a key-down keystroke while hotkey recording is active, with the same contract
 /// as the Windows `poll_recorded_hotkey`:
 ///
@@ -332,5 +483,42 @@ mod tests {
         // Ctrl+Shift+1 arrives from GPUI as "!" with Shift stripped.
         assert_eq!(label(ks("!", true, false, false, false)), "Ctrl+Shift+1");
         assert_eq!(label(ks("?", false, false, false, false)), "Shift+/");
+    }
+
+    #[test]
+    fn evdev_recording_handles_non_us_layouts_and_keypad_digits() {
+        // Turkish Q 'ğ' sits at physical KEY_LEFTBRACE (26); GPUI delivers "ğ" which
+        // `key_name_to_vk` cannot map, but `evdev_code` records VK_OEM_4 cleanly.
+        assert_eq!(
+            recorded_hotkey_from_event(&ks("ğ", false, false, false, false), 26),
+            Some(Ok((0xDB, 0)))
+        );
+        // Turkish Q 'ş' at KEY_SEMICOLON (39) with Ctrl.
+        assert_eq!(
+            recorded_hotkey_from_event(&ks("ş", true, false, false, false), 39),
+            Some(Ok((0xBA, MOD_CTRL)))
+        );
+        // Keypad 1 (KEY_KP1 = 79) stays distinct from top-row '1' (0x31).
+        assert_eq!(
+            recorded_hotkey_from_event(&ks("1", false, false, false, false), 79),
+            Some(Ok((0x61, 0)))
+        );
+        // KEY_ESC (1) cancels even if key name differs.
+        assert_eq!(
+            recorded_hotkey_from_event(&ks("", false, false, false, false), 1),
+            Some(Err(()))
+        );
+        // Modifier evdev codes keep waiting.
+        for mod_code in [29u32, 42, 54, 56, 97, 100, 125, 126] {
+            assert_eq!(
+                recorded_hotkey_from_event(&ks("shift", false, false, true, false), mod_code),
+                None
+            );
+        }
+        // Fallback when evdev_code == 0 still uses GPUI keystroke mapping.
+        assert_eq!(
+            recorded_hotkey_from_event(&ks("f5", true, false, false, false), 0),
+            Some(Ok((0x74, MOD_CTRL)))
+        );
     }
 }

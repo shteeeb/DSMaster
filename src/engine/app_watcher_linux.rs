@@ -1,26 +1,37 @@
-//! Linux foreground application watcher.
+//! Linux foreground application watcher, running-app picker, and desktop icon lookup.
 //!
-//! Watches the X11 root window's `_NET_ACTIVE_WINDOW` property on a dedicated connection and
-//! emits the lowercase executable basename of the focused window's process whenever it
-//! changes. This also covers XWayland windows inside Wayland sessions (where most Proton/Wine
-//! games run). For Wine processes the Windows executable name (e.g. `eldenring.exe`) is
-//! reported, so profile links are portable between Windows and Linux.
-//!
-//! Without an X display (pure Wayland session, or the connection fails) the watcher degrades
-//! silently: it logs once and periodically retries in the background.
+//! * **Active app tracking:** watches X11/XWayland `_NET_ACTIVE_WINDOW` (which covers X11
+//!   desktops and Proton/Wine games running under XWayland) and, on Wayland compositors
+//!   advertising `zwlr_foreign_toplevel_management_v1` (Sway, Hyprland, River, Wayfire,
+//!   COSMIC, ...), also tracks native Wayland toplevel activation.
+//! * **Running-app picker (`running_apps`):** combines X11/XWayland `_NET_CLIENT_LIST`,
+//!   live Wayland toplevels, and active user processes matched against XDG `.desktop`
+//!   applications or Wine/Proton `.exe` processes (covering KDE Plasma and GNOME Wayland).
+//! * **App icons (`exe_icon`):** resolves XDG `.desktop` `Icon=` entries from standard icon
+//!   themes (`.svg` via `resvg`, `.png` via `image`) into 32×32 BGRA pixels.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
+use parking_lot::Mutex;
 use tracing::{debug, info};
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle, event_created_child};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
+};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -33,40 +44,66 @@ use crate::hid::linux_sys::{poll_fds, pollfd};
 /// Delay between reconnection attempts when the X server is unavailable or went away.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Full paths of executables seen this session (focused, listed, or browsed), keyed by
+/// lowercase executable name, so linked games can display their desktop icons.
+static KNOWN_PATHS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Open native Wayland toplevels reported by `zwlr_foreign_toplevel_management_v1`.
+static WAYLAND_TOPLEVELS: LazyLock<Mutex<Vec<RunningApp>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
 pub struct ForegroundAppWatcher {
     rx: Receiver<String>,
     // Kept alive so the receiver never reports "disconnected" (the manager selects on it).
     _tx: Sender<String>,
-    worker: Option<(UnixStream, JoinHandle<()>)>,
+    workers: Vec<(UnixStream, JoinHandle<()>)>,
 }
 
 impl ForegroundAppWatcher {
     pub fn start() -> Self {
         let (tx, rx) = bounded::<String>(16);
-        let worker = if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-            info!("No X11/XWayland display. Automatic per-app profile switching is unavailable.");
-            None
-        } else {
-            Self::spawn(tx.clone())
-                .inspect_err(|error| {
-                    info!(%error, "Could not start automatic per-app profile switching");
-                })
-                .ok()
-        };
+        let mut workers = Vec::new();
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+
+        if has_display {
+            match Self::spawn("ds-fg-watcher", tx.clone(), watcher_thread) {
+                Ok(w) => workers.push(w),
+                Err(error) => {
+                    info!(%error, "Could not start X11 foreground-app watcher");
+                }
+            }
+        }
+        if has_wayland {
+            match Self::spawn("ds-fg-watcher-wl", tx.clone(), wayland_watcher_thread) {
+                Ok(w) => workers.push(w),
+                Err(error) => {
+                    debug!(%error, "Could not start Wayland foreground-app watcher");
+                }
+            }
+        }
+        if !has_display && !has_wayland {
+            info!("No X11 or Wayland display. Automatic per-app profile switching is unavailable.");
+        }
         Self {
             rx,
             _tx: tx,
-            worker,
+            workers,
         }
     }
 
-    fn spawn(tx: Sender<String>) -> io::Result<(UnixStream, JoinHandle<()>)> {
-        // Closing our end wakes the worker both in X11 poll and in the reconnect delay.
+    fn spawn(
+        name: &str,
+        tx: Sender<String>,
+        entry: fn(&Sender<String>, &UnixStream),
+    ) -> io::Result<(UnixStream, JoinHandle<()>)> {
+        // Closing our end wakes the worker both in poll and in the reconnect delay.
         let (stop, worker_stop) = UnixStream::pair()?;
         worker_stop.set_read_timeout(Some(RECONNECT_INTERVAL))?;
         let handle = thread::Builder::new()
-            .name("ds-fg-watcher".to_owned())
-            .spawn(move || watcher_thread(&tx, &worker_stop))?;
+            .name(name.to_owned())
+            .spawn(move || entry(&tx, &worker_stop))?;
         Ok((stop, handle))
     }
 
@@ -78,10 +115,19 @@ impl ForegroundAppWatcher {
 
 impl Drop for ForegroundAppWatcher {
     fn drop(&mut self) {
-        if let Some((stop, worker)) = self.worker.take() {
-            drop(stop);
-            let _ = worker.join();
+        let workers = std::mem::take(&mut self.workers);
+        // Drop all stop sockets first so workers wake in parallel, then join them.
+        let handles: Vec<JoinHandle<()>> = workers
+            .into_iter()
+            .map(|(stop, handle)| {
+                drop(stop);
+                handle
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
         }
+        WAYLAND_TOPLEVELS.lock().clear();
     }
 }
 
@@ -269,7 +315,12 @@ impl X11Session {
             .filter(|&p| p > 0);
         let class = class_cookie.reply().ok().map(|r| r.value);
 
-        let by_pid = pid.and_then(|pid| process_name(Path::new("/proc"), pid));
+        let by_pid = pid.and_then(|pid| {
+            if let Ok(exe_path) = fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")) {
+                let _ = remember_exe_path(&exe_path);
+            }
+            process_name(Path::new("/proc"), pid)
+        });
         Ok(by_pid
             .or_else(|| class.as_deref().and_then(name_from_wm_class))
             .map_or(Active::Unknown, Active::App))
@@ -353,6 +404,537 @@ fn name_from_wm_class(raw: &[u8]) -> Option<String> {
         .and_then(|s| windows_basename(&s).map(str::to_lowercase))
 }
 
+// ---------------------------------------------------------------------------
+// Wayland foreign-toplevel watcher (wlroots compositors: Sway, Hyprland, ...)
+// ---------------------------------------------------------------------------
+
+/// Normalizes a Wayland `app_id` into the lowercase executable / profile-link key.
+///
+/// Strips `.desktop` suffix and reverse-DNS prefixes (e.g. `org.mozilla.firefox` → `firefox`,
+/// `com.valvesoftware.Steam` → `steam`), while preserving Windows `.exe` names and
+/// Steam game IDs (`steam_app_1245620`).
+fn normalize_wayland_app_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s = trimmed
+        .strip_suffix(".desktop")
+        .or_else(|| trimmed.strip_suffix(".DESKTOP"))
+        .unwrap_or(trimmed);
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        return windows_basename(&lower).map(str::to_owned);
+    }
+    // If this matches a `.desktop` entry, prefer its actual executable basename so it aligns
+    // with X11/process links (e.g. `org.kde.konsole` → `konsole`).
+    if let Some(exe) = desktop_index().exe_for_desktop_id(&lower) {
+        return Some(exe.to_owned());
+    }
+    let parts: Vec<&str> = lower.split('.').collect();
+    if parts.len() >= 3
+        && matches!(
+            parts[0],
+            "org" | "com" | "io" | "net" | "dev" | "app" | "me" | "uk" | "de" | "fr" | "eu" | "edu"
+        )
+    {
+        return parts
+            .last()
+            .copied()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+    }
+    Some(lower)
+}
+
+#[derive(Default)]
+struct WlToplevelInfo {
+    app_id: String,
+    title: String,
+    activated: bool,
+}
+
+struct WlWatcherState {
+    manager: Option<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
+    toplevels: HashMap<ObjectId, WlToplevelInfo>,
+    tx: Sender<String>,
+    last_emitted: Option<String>,
+    finished: bool,
+}
+
+impl WlWatcherState {
+    fn sync_snapshot(&self) {
+        let mut apps = Vec::new();
+        for info in self.toplevels.values() {
+            let Some(exe) = normalize_wayland_app_id(&info.app_id) else {
+                continue;
+            };
+            if exe == "dsmaster" {
+                continue;
+            }
+            let title = if info.title.trim().is_empty() {
+                exe.clone()
+            } else {
+                info.title.trim().to_owned()
+            };
+            apps.push(RunningApp { exe, title });
+        }
+        *WAYLAND_TOPLEVELS.lock() = apps;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WlWatcherState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &WlConnection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "zwlr_foreign_toplevel_manager_v1"
+        {
+            state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+        }
+    }
+}
+
+impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()>
+    for WlWatcherState
+{
+    fn event(
+        state: &mut Self,
+        _: &zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                state.toplevels.insert(toplevel.id(), WlToplevelInfo::default());
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                state.finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(WlWatcherState, zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> for WlWatcherState {
+    fn event(
+        state: &mut Self,
+        handle: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = handle.id();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                state.toplevels.entry(id).or_default().app_id = app_id;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                state.toplevels.entry(id).or_default().title = title;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
+                let activated = raw
+                    .chunks_exact(4)
+                    .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == 2);
+                state.toplevels.entry(id).or_default().activated = activated;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                state.sync_snapshot();
+                if let Some(info) = state.toplevels.get(&id)
+                    && info.activated
+                    && let Some(exe) = normalize_wayland_app_id(&info.app_id)
+                    && state.last_emitted.as_deref() != Some(exe.as_str())
+                {
+                    debug!(exe = %exe, "Wayland foreground app changed");
+                    let _ = state.tx.try_send(exe.clone());
+                    state.last_emitted = Some(exe);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                state.toplevels.remove(&id);
+                handle.destroy();
+                state.sync_snapshot();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wayland_watcher_thread(tx: &Sender<String>, stop: &UnixStream) {
+    let Ok(conn) = WlConnection::connect_to_env() else {
+        debug!("Wayland foreground-app watcher could not connect");
+        return;
+    };
+    let mut queue = conn.new_event_queue::<WlWatcherState>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let mut state = WlWatcherState {
+        manager: None,
+        toplevels: HashMap::new(),
+        tx: tx.clone(),
+        last_emitted: None,
+        finished: false,
+    };
+    if queue.roundtrip(&mut state).is_err() {
+        return;
+    }
+    if state.manager.is_none() {
+        debug!(
+            "Compositor does not advertise zwlr_foreign_toplevel_management_v1; \
+             native Wayland focus tracking unavailable (XWayland tracking still active)"
+        );
+        return;
+    }
+    debug!("Foreground-app watcher connected to Wayland foreign-toplevel manager");
+    let _ = queue.roundtrip(&mut state);
+
+    while !state.finished {
+        if queue.dispatch_pending(&mut state).is_err() {
+            break;
+        }
+        if conn.flush().is_err() {
+            break;
+        }
+        let Some(guard) = conn.prepare_read() else {
+            continue;
+        };
+        let mut fds = [
+            pollfd(stop.as_raw_fd(), libc::POLLIN),
+            pollfd(guard.connection_fd().as_raw_fd(), libc::POLLIN),
+        ];
+        match poll_fds(&mut fds, None) {
+            Ok(_) if fds[0].revents != 0 => {
+                drop(guard);
+                break;
+            }
+            Ok(_) if fds[1].revents & libc::POLLIN != 0 => {
+                if guard.read().is_err() {
+                    break;
+                }
+            }
+            _ => {
+                drop(guard);
+                break;
+            }
+        }
+    }
+    if let Some(mgr) = state.manager.take() {
+        mgr.stop();
+        let _ = conn.flush();
+    }
+    WAYLAND_TOPLEVELS.lock().clear();
+}
+
+// ---------------------------------------------------------------------------
+// XDG .desktop entry & icon resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DesktopAppInfo {
+    name: String,
+    icon: Option<String>,
+    desktop_path: PathBuf,
+    exec_exe: Option<String>,
+}
+
+#[derive(Default)]
+struct DesktopIndex {
+    /// Lowercase executable basename -> desktop app metadata.
+    by_exe: HashMap<String, DesktopAppInfo>,
+    /// Lowercase desktop file stem (e.g. `org.mozilla.firefox`) -> desktop app metadata.
+    by_id: HashMap<String, DesktopAppInfo>,
+}
+
+impl DesktopIndex {
+    fn exe_for_desktop_id(&self, id: &str) -> Option<&str> {
+        self.by_id.get(id)?.exec_exe.as_deref()
+    }
+
+    fn lookup(&self, key: &str) -> Option<&DesktopAppInfo> {
+        let lower = key.to_ascii_lowercase();
+        self.by_exe
+            .get(&lower)
+            .or_else(|| self.by_id.get(&lower))
+            .or_else(|| {
+                let stem = lower.strip_suffix(".desktop")?;
+                self.by_id.get(stem).or_else(|| self.by_exe.get(stem))
+            })
+    }
+}
+
+fn desktop_index() -> &'static DesktopIndex {
+    static INDEX: LazyLock<DesktopIndex> = LazyLock::new(build_desktop_index);
+    &INDEX
+}
+
+fn xdg_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        dirs.push(home);
+    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share"));
+        dirs.push(home.join(".local/share/flatpak/exports/share"));
+    }
+    let sys = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    for part in sys.split(':').filter(|p| !p.is_empty()) {
+        dirs.push(PathBuf::from(part));
+    }
+    for extra in [
+        "/var/lib/flatpak/exports/share",
+        "/var/lib/snapd/desktop",
+    ] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// Extracts the primary executable basename from a `.desktop` `Exec=` line, skipping
+/// leading `env KEY=VAL` wrappers and quotes.
+fn exec_basename_from_desktop(exec: &str) -> Option<String> {
+    let mut tokens = exec.split_whitespace();
+    while let Some(raw) = tokens.next() {
+        let tok = raw.trim_matches(['"', '\'']);
+        if tok.is_empty() || tok.starts_with('%') {
+            continue;
+        }
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok);
+        if base == "env" || tok.contains('=') {
+            continue;
+        }
+        if base == "flatpak" {
+            // `flatpak run com.example.App` → use the app id's last segment if present.
+            for arg in tokens {
+                if !arg.starts_with('-') && arg != "run" && arg.contains('.') {
+                    return arg
+                        .rsplit('.')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase);
+                }
+            }
+            return None;
+        }
+        return Some(base.to_ascii_lowercase());
+    }
+    None
+}
+
+fn parse_desktop_entry(contents: &str, path: &Path) -> Option<DesktopAppInfo> {
+    let mut in_entry = false;
+    let mut is_app = false;
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut name: Option<String> = None;
+    let mut icon: Option<String> = None;
+    let mut exec: Option<String> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" => is_app = val == "Application",
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "Name" if name.is_none() => name = Some(val.to_owned()),
+            "Icon" if icon.is_none() && !val.is_empty() => icon = Some(val.to_owned()),
+            "Exec" if exec.is_none() && !val.is_empty() => exec = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+
+    if !is_app || no_display || hidden {
+        return None;
+    }
+    let name = name?;
+    let exec_exe = exec.as_deref().and_then(exec_basename_from_desktop);
+    Some(DesktopAppInfo {
+        name,
+        icon,
+        desktop_path: path.to_path_buf(),
+        exec_exe,
+    })
+}
+
+fn build_desktop_index() -> DesktopIndex {
+    let mut index = DesktopIndex::default();
+    for data_dir in xdg_data_dirs() {
+        let app_dir = data_dir.join("applications");
+        let Ok(entries) = fs::read_dir(&app_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(contents) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(info) = parse_desktop_entry(&contents, &path) else {
+                continue;
+            };
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                index
+                    .by_id
+                    .entry(stem.to_ascii_lowercase())
+                    .or_insert_with(|| info.clone());
+            }
+            if let Some(exe) = &info.exec_exe {
+                index.by_exe.entry(exe.clone()).or_insert(info);
+            }
+        }
+    }
+    index
+}
+
+fn find_icon_file(icon_name: &str) -> Option<PathBuf> {
+    let as_path = Path::new(icon_name);
+    if as_path.is_absolute() && as_path.is_file() {
+        return Some(as_path.to_path_buf());
+    }
+    let stem = icon_name
+        .strip_suffix(".svg")
+        .or_else(|| icon_name.strip_suffix(".png"))
+        .unwrap_or(icon_name);
+
+    let themes = ["hicolor", "breeze", "breeze-dark", "Adwaita", "Papirus"];
+    let sizes = [
+        "48x48", "64x64", "32x32", "128x128", "scalable", "256x256", "24x24",
+    ];
+    let categories = ["apps", "games", "categories", "mimetypes"];
+
+    for data_dir in xdg_data_dirs() {
+        let icons_dir = data_dir.join("icons");
+        for theme in themes {
+            let theme_dir = icons_dir.join(theme);
+            if !theme_dir.is_dir() {
+                continue;
+            }
+            for size in sizes {
+                for cat in categories {
+                    let dir = theme_dir.join(size).join(cat);
+                    for ext in ["svg", "png"] {
+                        let candidate = dir.join(format!("{stem}.{ext}"));
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            // Breeze also uses `apps/48/<name>.svg`.
+            for cat in ["apps", "games"] {
+                for size in ["48", "64", "32"] {
+                    let dir = theme_dir.join(cat).join(size);
+                    for ext in ["svg", "png"] {
+                        let candidate = dir.join(format!("{stem}.{ext}"));
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        let pixmaps = data_dir.join("pixmaps");
+        for ext in ["svg", "png"] {
+            let candidate = pixmaps.join(format!("{stem}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for ext in ["svg", "png"] {
+        let candidate = Path::new("/usr/share/pixmaps").join(format!("{stem}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn load_icon_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    const ICON_SIZE: u32 = 32;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("svg") {
+        let data = fs::read(path).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+        let mut pixmap = tiny_skia::Pixmap::new(ICON_SIZE, ICON_SIZE)?;
+        let ts = tree.size();
+        let scale = (ICON_SIZE as f32 / ts.width().max(1.0))
+            .min(ICON_SIZE as f32 / ts.height().max(1.0));
+        let tx = (ICON_SIZE as f32 - ts.width() * scale) * 0.5;
+        let ty = (ICON_SIZE as f32 - ts.height() * scale) * 0.5;
+        let tf = tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+        resvg::render(&tree, tf, &mut pixmap.as_mut());
+        // GPUI `RenderImage` expects BGRA bytes.
+        let bgra: Vec<u8> = pixmap
+            .pixels()
+            .iter()
+            .flat_map(|px| {
+                let c = px.demultiply();
+                [c.blue(), c.green(), c.red(), c.alpha()]
+            })
+            .collect();
+        return Some((ICON_SIZE, ICON_SIZE, bgra));
+    }
+
+    let img = image::open(path).ok()?;
+    let resized = img
+        .resize_exact(ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let bgra: Vec<u8> = resized
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    Some((ICON_SIZE, ICON_SIZE, bgra))
+}
+
+// ---------------------------------------------------------------------------
+// Running-app picker (X11/XWayland + Wayland toplevels + /proc desktop/Wine scan)
+// ---------------------------------------------------------------------------
+
 /// An app with a window on the desktop, for picking games to link to a profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningApp {
@@ -360,22 +942,258 @@ pub struct RunningApp {
     pub title: String,
 }
 
-/// Not listed on Linux yet: the game picker offers recently focused apps and a file browser.
+const IGNORED_WINE_EXES: &[&str] = &[
+    "services.exe",
+    "winedevice.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "conhost.exe",
+    "tabtip.exe",
+    "start.exe",
+    "wineboot.exe",
+    "wineserver",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "steamerrorreporter.exe",
+    "gameoverlayui.exe",
+    "crashhandler.exe",
+];
+
+fn x11_running_apps() -> Vec<RunningApp> {
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+        return Vec::new();
+    };
+    let intern = |name: &[u8]| -> Option<Atom> {
+        conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
+    };
+    let (Some(client_list), Some(net_wm_pid), Some(net_wm_name), Some(net_wm_window_type)) = (
+        intern(b"_NET_CLIENT_LIST"),
+        intern(b"_NET_WM_PID"),
+        intern(b"_NET_WM_NAME"),
+        intern(b"_NET_WM_WINDOW_TYPE"),
+    ) else {
+        return Vec::new();
+    };
+    let ignored_types: HashSet<Atom> = [
+        b"_NET_WM_WINDOW_TYPE_DOCK".as_slice(),
+        b"_NET_WM_WINDOW_TYPE_DESKTOP",
+        b"_NET_WM_WINDOW_TYPE_SPLASH",
+        b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
+        b"_NET_WM_WINDOW_TYPE_TOOLTIP",
+    ]
+    .into_iter()
+    .filter_map(intern)
+    .collect();
+
+    let Some(reply) = conn
+        .get_property(false, root, client_list, AtomEnum::WINDOW, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return Vec::new();
+    };
+    let Some(windows) = reply.value32() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for win in windows {
+        if let Ok(Ok(tr)) = conn
+            .get_property(false, win, net_wm_window_type, AtomEnum::ATOM, 0, 8)
+            .map(|c| c.reply())
+            && tr
+                .value32()
+                .is_some_and(|mut v| v.any(|a| ignored_types.contains(&a)))
+        {
+            continue;
+        }
+        let pid = conn
+            .get_property(false, win, net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .filter(|&p| p > 0);
+        let class = conn
+            .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value);
+        let exe = pid
+            .and_then(|p| {
+                if let Ok(ep) = fs::read_link(Path::new("/proc").join(p.to_string()).join("exe")) {
+                    let _ = remember_exe_path(&ep);
+                }
+                process_name(Path::new("/proc"), p)
+            })
+            .or_else(|| class.as_deref().and_then(name_from_wm_class));
+        let Some(exe) = exe else {
+            continue;
+        };
+        if exe == "dsmaster" {
+            continue;
+        }
+        let title_bytes = conn
+            .get_property(false, win, net_wm_name, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.value)
+            })
+            .unwrap_or_default();
+        let title = String::from_utf8_lossy(&title_bytes).trim().to_owned();
+        let title = if title.is_empty() {
+            desktop_index()
+                .lookup(&exe)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| exe.clone())
+        } else {
+            title
+        };
+        out.push(RunningApp { exe, title });
+    }
+    out
+}
+
+fn proc_desktop_and_wine_apps() -> Vec<RunningApp> {
+    let my_uid = unsafe { libc::geteuid() };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let index = desktop_index();
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(meta) = fs::metadata(&dir) else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+        let cmdline = fs::read(dir.join("cmdline")).ok();
+        let exe_link = fs::read_link(dir.join("exe")).ok();
+        let Some(exe) = name_from_proc_parts(cmdline.as_deref(), exe_link.as_deref(), None) else {
+            continue;
+        };
+        if exe == "dsmaster" || IGNORED_WINE_EXES.contains(&exe.as_str()) {
+            continue;
+        }
+        if exe.ends_with(".exe") {
+            let title = exe
+                .strip_suffix(".exe")
+                .unwrap_or(&exe)
+                .to_owned();
+            out.push(RunningApp { exe, title });
+            continue;
+        }
+        if let Some(info) = index.lookup(&exe) {
+            if let Some(ref ep) = exe_link {
+                let _ = remember_exe_path(ep);
+            }
+            out.push(RunningApp {
+                exe,
+                title: info.name.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Lists running desktop apps and Wine/Proton games for the profile game picker.
 pub fn running_apps() -> Vec<RunningApp> {
-    Vec::new()
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    let mut push_unique = |app: RunningApp| {
+        if app.exe == "dsmaster" || app.exe.is_empty() {
+            return;
+        }
+        if seen.insert(app.exe.clone()) {
+            apps.push(app);
+        }
+    };
+
+    // Prefer real window titles from X11/XWayland and Wayland toplevels first, then supplement
+    // with user GUI / Wine processes from `/proc` (covers KDE Plasma and GNOME Wayland).
+    for app in x11_running_apps() {
+        push_unique(app);
+    }
+    for app in WAYLAND_TOPLEVELS.lock().iter().cloned() {
+        push_unique(app);
+    }
+    for app in proc_desktop_and_wine_apps() {
+        push_unique(app);
+    }
+
+    apps.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.exe.cmp(&b.exe))
+    });
+    apps
 }
 
-/// App icons are Windows-only for now (the picker shows letter tiles instead).
+/// Records where an executable lives; returns its lowercase file name.
 pub fn remember_exe_path(path: &Path) -> Option<String> {
-    Some(path.file_name()?.to_str()?.to_ascii_lowercase())
+    let exe = path.file_name()?.to_str()?.to_ascii_lowercase();
+    KNOWN_PATHS.lock().insert(exe.clone(), path.to_path_buf());
+    Some(exe)
 }
 
-pub fn known_exe_path(_exe: &str) -> Option<std::path::PathBuf> {
-    None
+/// Full path (or `.desktop` file path) of an executable for icon lookup.
+pub fn known_exe_path(exe: &str) -> Option<PathBuf> {
+    let lower = exe.to_ascii_lowercase();
+    if let Some(path) = KNOWN_PATHS.lock().get(&lower).cloned() {
+        return Some(path);
+    }
+    desktop_index()
+        .lookup(&lower)
+        .map(|info| info.desktop_path.clone())
 }
 
-pub fn exe_icon(_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    None
+/// Resolves the app's 32×32 desktop icon as `(width, height, top-down BGRA pixels)`.
+pub fn exe_icon(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    // Direct image/SVG path (also useful for tests and custom desktop icon paths).
+    if matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("svg" | "png")
+    ) {
+        return load_icon_bgra(path);
+    }
+    // `.desktop` file directly.
+    if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+        let contents = fs::read_to_string(path).ok()?;
+        let info = parse_desktop_entry(&contents, path)?;
+        let icon_file = find_icon_file(info.icon.as_deref()?)?;
+        return load_icon_bgra(&icon_file);
+    }
+    // Executable path → look up matching `.desktop` entry's `Icon=`.
+    let exe = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let info = desktop_index().lookup(&exe)?;
+    let icon_file = find_icon_file(info.icon.as_deref()?)?;
+    load_icon_bgra(&icon_file)
 }
 
 #[cfg(test)]
@@ -634,5 +1452,76 @@ mod tests {
             "drop took {:?}",
             t.elapsed()
         );
+    }
+
+    #[test]
+    fn normalizes_wayland_app_ids() {
+        assert_eq!(
+            normalize_wayland_app_id("org.example.MyGame.desktop").as_deref(),
+            Some("mygame")
+        );
+        assert_eq!(
+            normalize_wayland_app_id("com.valvesoftware.Steam").as_deref(),
+            Some("steam")
+        );
+        assert_eq!(
+            normalize_wayland_app_id("EldenRing.exe").as_deref(),
+            Some("eldenring.exe")
+        );
+        assert_eq!(
+            normalize_wayland_app_id("steam_app_1245620").as_deref(),
+            Some("steam_app_1245620")
+        );
+        assert_eq!(normalize_wayland_app_id("   "), None);
+    }
+
+    #[test]
+    fn parses_desktop_entries_and_exec_lines() {
+        let entry = "\
+[Desktop Entry]
+Type=Application
+Name=Super Game
+Exec=env SDL_VIDEODRIVER=wayland /usr/bin/supergame %U
+Icon=supergame
+[Desktop Action Foo]
+Name=Ignored Action
+";
+        let info = parse_desktop_entry(entry, Path::new("/tmp/supergame.desktop")).unwrap();
+        assert_eq!(info.name, "Super Game");
+        assert_eq!(info.icon.as_deref(), Some("supergame"));
+        assert_eq!(info.exec_exe.as_deref(), Some("supergame"));
+
+        assert_eq!(
+            exec_basename_from_desktop("flatpak run --branch=stable com.heroicgameslauncher.hgl @@ %u")
+                .as_deref(),
+            Some("hgl")
+        );
+
+        let hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\n";
+        assert!(parse_desktop_entry(hidden, Path::new("/tmp/h.desktop")).is_none());
+    }
+
+    #[test]
+    fn remembers_paths_and_renders_svg_icon_as_bgra() {
+        let p = FakeProc::new();
+        let svg_path = p.0.join("red.svg");
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        assert_eq!(
+            remember_exe_path(Path::new("/opt/TestApp/MyApp")).as_deref(),
+            Some("myapp")
+        );
+        assert_eq!(
+            known_exe_path("MyApp").as_deref(),
+            Some(Path::new("/opt/TestApp/MyApp"))
+        );
+        let (w, h, bgra) = exe_icon(&svg_path).expect("svg icon");
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(bgra.len(), 32 * 32 * 4);
+        // Pure red (#ff0000) in BGRA is [B=0, G=0, R=255, A=255].
+        assert_eq!(&bgra[..4], &[0, 0, 255, 255]);
     }
 }

@@ -74,8 +74,12 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 # StatusNotifierItem tray icon + freedesktop notifications over D-Bus (zbus is already in GPUI's tree).
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Native Wayland layer-shell toast overlays and foreign-toplevel active-app detection.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
 [profile.release]
@@ -98,5 +102,8 @@ overflow-checks = false
 
 # `xattr 0.2.3` (pulled in by gpui -> zed-async-tar on Unix) references `libc::ENOATTR`,
 # which newer libc releases no longer define for Linux. Use a locally patched copy.
+# `gpui 0.2.2` is locally patched for Linux tray lifecycle, XDG activation tokens,
+# xdg-toplevel-icon-v1, X11 HasWindowHandle, WmCapabilities, and evdev keycode capture.
 [patch.crates-io]
 xattr = { path = "third_party/xattr" }
+gpui = { path = "third_party/gpui" }
