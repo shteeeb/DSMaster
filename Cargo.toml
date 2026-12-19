@@ -9,6 +9,12 @@ readme = "README.md"
 keywords = ["dualsense", "controller", "gamepad", "windows", "linux"]
 categories = ["hardware-support", "gui"]
 
+[features]
+default = []
+# Opt-in runtime latency & frame-rate telemetry logged every 5 s under `dsmaster::perf`.
+# Zero runtime overhead when disabled.
+perf-metrics = []
+
 [dependencies]
 arc-swap = "1.9"
 bitflags = "2"
@@ -77,6 +83,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
 
 [profile.gui]
 inherits = "dev"

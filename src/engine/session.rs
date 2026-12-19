@@ -432,6 +432,8 @@ fn session_loop(
         "Controller session started"
     );
 
+    let mut perf = crate::perf::SessionPerf::new(session_id);
+
     while !stop_flag.load(Ordering::Acquire) {
         let read_timeout = if turbo_state.is_active()
             || keyboard.has_pending_macro()
@@ -449,8 +451,9 @@ fn session_loop(
             }
         };
 
-        let (processed, loop_now) = match outcome {
+        let (processed, loop_now, report_perf_start) = match outcome {
             ReadOutcome::Report(bytes) => {
+                let report_start = perf.mark();
                 last_report_at = Instant::now();
                 if info.transport == Transport::Bluetooth
                     && bytes.len() >= 78
@@ -463,6 +466,7 @@ fn session_loop(
                         #[cfg(target_os = "linux")]
                         mic_guard.audio_packet(last_report_at, bytes[11] & 0x04 != 0);
                         let _ = br.mic_opus_tx.try_send(pkt);
+                        perf.record_bt_mic_pkt();
                     }
                     continue;
                 }
@@ -1113,6 +1117,7 @@ fn session_loop(
                                 .unwrap_or(AdaptiveTriggerEffect::Off)
                         };
 
+                        let out_start = perf.mark();
                         flush_output(
                             &mut device,
                             bt_audio_worker.as_ref(),
@@ -1150,6 +1155,7 @@ fn session_loop(
                             },
                             &mut bt_seq,
                         );
+                        perf.record_output_write(out_start);
                         if release_triggers {
                             triggers_touched = false;
                         }
@@ -1204,7 +1210,7 @@ fn session_loop(
                     &mut last_bt_disconnect_attempt,
                 );
 
-                (proc_in, now)
+                (proc_in, now, Some(report_start))
             }
             ReadOutcome::Timeout => {
                 let now = Instant::now();
@@ -1355,7 +1361,7 @@ fn session_loop(
                         if let Some(vc) = target.as_deref_mut() {
                             let _ = vc.submit(&base);
                         }
-                        (base, now)
+                        (base, now, None)
                     } else {
                         continue;
                     }
@@ -1456,6 +1462,9 @@ fn session_loop(
             virtual_speaker_active,
             virtual_mic_active,
         });
+        if let Some(start) = report_perf_start {
+            perf.record_report(start);
+        }
     }
 
     keyboard.release_all();

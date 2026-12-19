@@ -222,12 +222,16 @@ impl HapticsTestPulse {
 
 struct StereoRing {
     buf: VecDeque<(f32, f32)>,
+    #[cfg(feature = "perf-metrics")]
+    trims: u64,
 }
 
 impl StereoRing {
     fn new(cap: usize) -> Self {
         Self {
             buf: VecDeque::with_capacity(cap),
+            #[cfg(feature = "perf-metrics")]
+            trims: 0,
         }
     }
 
@@ -242,6 +246,22 @@ impl StereoRing {
         if self.buf.len() > RING_LAG_LIMIT_FRAMES {
             let drop_count = self.buf.len() - RING_LAG_TRIM_TARGET;
             self.buf.drain(..drop_count);
+            #[cfg(feature = "perf-metrics")]
+            {
+                self.trims += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn take_trims(&mut self) -> u64 {
+        #[cfg(feature = "perf-metrics")]
+        {
+            std::mem::take(&mut self.trims)
+        }
+        #[cfg(not(feature = "perf-metrics"))]
+        {
+            0
         }
     }
 
@@ -434,7 +454,7 @@ impl Drop for BtAudioWorkerHandle {
     }
 }
 
-fn create_ds5_opus_encoder() -> Result<OpusEncoder, String> {
+pub(crate) fn create_ds5_opus_encoder() -> Result<OpusEncoder, String> {
     let mut enc = OpusEncoder::new(TARGET_RATE as i32, 2, Application::RestrictedLowDelay)
         .map_err(|e| format!("OpusEncoder::new: {e:?}"))?;
     enc.bitrate_bps = (DS_BT_AUDIO_OPUS_BYTES as i32) * 8 * 100;
@@ -557,9 +577,12 @@ fn bt_audio_worker_loop(
     let tick_dur = Duration::from_micros(TICK_INTERVAL_US);
     let mut next_tick = Instant::now() + tick_dur;
 
+    let mut perf = crate::perf::BtAudioPerf::new();
+
     info!("Bluetooth audio/haptics worker started");
 
     while !stop_flag.load(Ordering::Acquire) {
+        let tick_start = perf.mark();
         let prof = profile_swap.load();
 
         let cur_spk_seq = test_signal.speaker_seq();
@@ -722,7 +745,12 @@ fn bt_audio_worker_loop(
                     ring.buf.clear();
                 }
             }
-            let _ = ring.read_512(&mut pull_512);
+            for _ in 0..ring.take_trims() {
+                perf.record_ring_trim();
+            }
+            if !ring.read_512(&mut pull_512) {
+                perf.record_ring_underrun();
+            }
         } else {
             wasapi = None;
             ring.buf.clear();
@@ -989,7 +1017,9 @@ fn bt_audio_worker_loop(
         // Absolute schedule pacing; never burst catch-up frames, and never insert
         // a full extra tick sleep on a slight write overrun.
         let now_after = Instant::now();
-        if now_after < next_tick {
+        let overrun = now_after >= next_tick;
+        perf.record_tick(tick_start, overrun);
+        if !overrun {
             let wait_us = next_tick
                 .duration_since(now_after)
                 .as_micros()

@@ -1,6 +1,6 @@
 mod controller_view;
 mod dualsense_paths;
-mod gyro_view;
+pub(crate) mod gyro_view;
 mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
@@ -404,6 +404,236 @@ enum TriggerDropdown {
     Right,
 }
 
+/// Maximum controllers tracked inline in `UiVisibleDigest` without heap allocation.
+const DIGEST_MAX_SIDEBAR: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarEntryDigest {
+    session_id: u64,
+    active: bool,
+    battery_percent: u8,
+    battery_status: BatteryStatus,
+    emulation: EmulationMode,
+    transport: Transport,
+}
+
+impl SidebarEntryDigest {
+    const EMPTY: Self = Self {
+        session_id: 0,
+        active: false,
+        battery_percent: 0,
+        battery_status: BatteryStatus::Unknown,
+        emulation: EmulationMode::None,
+        transport: Transport::Usb,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StageDigest {
+    session_id: u64,
+    active: bool,
+    left_stick: [u8; 2],
+    right_stick: [u8; 2],
+    raw_left_stick: [u8; 2],
+    raw_right_stick: [u8; 2],
+    l2_analog: u8,
+    r2_analog: u8,
+    dpad: DPad,
+    buttons: DualSenseButtons,
+    touch: [(bool, u16, u16); 2],
+    active_lightbar_rgb: Option<[u8; 3]>,
+    headphone_connected: bool,
+    mic_connected: bool,
+    mic_muted_hw: bool,
+    #[cfg(target_os = "linux")]
+    bt_mic_driver_conflict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageExtraDigest {
+    None,
+    QuickSettings {
+        polling_hz_round: u16,
+        interval_x10: u16,
+        connected_secs: u32,
+        rumble_max: u8,
+        bt_streaming: bool,
+    },
+    Triggers {
+        rumble_large: u8,
+        rumble_small: u8,
+    },
+    Audio {
+        bt_audio_streaming: bool,
+        bt_haptics_streaming: bool,
+        bt_mic_streaming: bool,
+        bt_speaker_level: u8,
+        bt_haptics_level: u8,
+        bt_mic_level: u8,
+        mic_meter_level: Option<u8>,
+    },
+    MotionRemap {
+        /// Canonicalized unit quaternion quantized to 1/2048 (~0.03° resolution).
+        orientation_q: [i16; 4],
+        gyro_x10: [i32; 3],
+        accel_x100: [i32; 3],
+    },
+    DeviceInfo {
+        polling_hz_round: u16,
+        connected_secs: u32,
+        idle_secs: u32,
+        firmware_version: u32,
+        hardware_version: u32,
+        mac_address: [u8; 6],
+        headphone_connected: bool,
+        mic_connected: bool,
+        mic_muted_hw: bool,
+    },
+}
+
+/// Zero-allocation digest of all live telemetry fields visibly rendered on the current page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UiVisibleDigest {
+    page: ActivePage,
+    selected_idx: usize,
+    show_raw_sticks: bool,
+    sidebar_count: usize,
+    sidebar: [SidebarEntryDigest; DIGEST_MAX_SIDEBAR],
+    stage: Option<StageDigest>,
+    extra: PageExtraDigest,
+}
+
+fn quantize_orientation(q: [f32; 4]) -> [i16; 4] {
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let (w, x, y, z) = if norm > 1e-6 {
+        let inv = 1.0 / norm;
+        (q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv)
+    } else {
+        (1.0, 0.0, 0.0, 0.0)
+    };
+    // Canonicalize sign (`q` and `-q` represent the exact same 3D rotation).
+    let sign = if w < 0.0
+        || (w == 0.0 && (x < 0.0 || (x == 0.0 && (y < 0.0 || (y == 0.0 && z < 0.0)))))
+    {
+        -1.0
+    } else {
+        1.0
+    };
+    let quant = |v: f32| (v * sign * 2048.0).round().clamp(-2048.0, 2048.0) as i16;
+    [quant(w), quant(x), quant(y), quant(z)]
+}
+
+fn build_visible_digest(
+    page: ActivePage,
+    selected_idx: usize,
+    show_raw_sticks: bool,
+    snapshots: &[TelemetrySnapshot],
+    mic_meter_level: Option<u8>,
+) -> UiVisibleDigest {
+    let mut sidebar = [SidebarEntryDigest::EMPTY; DIGEST_MAX_SIDEBAR];
+    for (slot, snap) in sidebar.iter_mut().zip(snapshots.iter()) {
+        *slot = SidebarEntryDigest {
+            session_id: snap.session_id,
+            active: snap.active,
+            battery_percent: snap.battery_percent,
+            battery_status: snap.battery_status,
+            emulation: snap.emulation,
+            transport: snap.transport,
+        };
+    }
+
+    let sel = snapshots
+        .get(selected_idx)
+        .or_else(|| snapshots.first());
+
+    let stage = if page.shows_controller_stage() {
+        sel.map(|s| StageDigest {
+            session_id: s.session_id,
+            active: s.active,
+            left_stick: s.left_stick,
+            right_stick: s.right_stick,
+            raw_left_stick: s.raw_left_stick,
+            raw_right_stick: s.raw_right_stick,
+            l2_analog: s.l2_analog,
+            r2_analog: s.r2_analog,
+            dpad: s.dpad,
+            buttons: s.buttons,
+            touch: [
+                (s.touch[0].active, s.touch[0].x, s.touch[0].y),
+                (s.touch[1].active, s.touch[1].x, s.touch[1].y),
+            ],
+            active_lightbar_rgb: s.active_lightbar_rgb,
+            headphone_connected: s.headphone_connected,
+            mic_connected: s.mic_connected,
+            mic_muted_hw: s.mic_muted_hw,
+            #[cfg(target_os = "linux")]
+            bt_mic_driver_conflict: s.bt_mic_driver_conflict,
+        })
+    } else {
+        None
+    };
+
+    let extra = match (page, sel) {
+        (ActivePage::QuickSettings, Some(s)) => {
+            let hz_round = s.polling_hz.max(0.0).round().min(u16::MAX as f32) as u16;
+            let interval_x10 = if s.polling_hz > 0.5 {
+                ((1000.0 / s.polling_hz) * 10.0)
+                    .round()
+                    .clamp(0.0, u16::MAX as f32) as u16
+            } else {
+                0
+            };
+            PageExtraDigest::QuickSettings {
+                polling_hz_round: hz_round,
+                interval_x10,
+                connected_secs: s.connected_secs,
+                rumble_max: s.rumble_large.max(s.rumble_small),
+                bt_streaming: s.bt_audio_streaming || s.bt_haptics_streaming,
+            }
+        }
+        (ActivePage::Triggers, Some(s)) => PageExtraDigest::Triggers {
+            rumble_large: s.rumble_large,
+            rumble_small: s.rumble_small,
+        },
+        (ActivePage::Audio, Some(s)) => PageExtraDigest::Audio {
+            bt_audio_streaming: s.bt_audio_streaming,
+            bt_haptics_streaming: s.bt_haptics_streaming,
+            bt_mic_streaming: s.bt_mic_streaming,
+            bt_speaker_level: s.bt_speaker_level,
+            bt_haptics_level: s.bt_haptics_level,
+            bt_mic_level: s.bt_mic_level,
+            mic_meter_level,
+        },
+        (ActivePage::MotionRemap, Some(s)) => PageExtraDigest::MotionRemap {
+            orientation_q: quantize_orientation(s.orientation),
+            gyro_x10: s.gyro_dps.map(|v| (v * 10.0).round() as i32),
+            accel_x100: s.accel_g.map(|v| (v * 100.0).round() as i32),
+        },
+        (ActivePage::DeviceInfo, Some(s)) => PageExtraDigest::DeviceInfo {
+            polling_hz_round: s.polling_hz.max(0.0).round().min(u16::MAX as f32) as u16,
+            connected_secs: s.connected_secs,
+            idle_secs: s.idle_secs,
+            firmware_version: s.firmware_version,
+            hardware_version: s.hardware_version,
+            mac_address: s.mac_address,
+            headphone_connected: s.headphone_connected,
+            mic_connected: s.mic_connected,
+            mic_muted_hw: s.mic_muted_hw,
+        },
+        _ => PageExtraDigest::None,
+    };
+
+    UiVisibleDigest {
+        page,
+        selected_idx,
+        show_raw_sticks,
+        sidebar_count: snapshots.len(),
+        sidebar,
+        stage,
+        extra,
+    }
+}
+
 pub struct DsMasterView {
     engine: Option<Engine>,
     engine_error: Option<String>,
@@ -459,6 +689,8 @@ pub struct DsMasterView {
     known_sessions: HashMap<u64, KnownSessionInfo>,
     low_battery_notified: HashSet<u64>,
     last_tray_battery: Option<(u8, bool)>,
+    window_active: bool,
+    last_rendered_digest: Option<UiVisibleDigest>,
     window_ctl: WindowControlState,
     run_at_startup: bool,
     tray_tx: crossbeam_channel::Sender<TrayAction>,
@@ -516,10 +748,11 @@ impl DsMasterView {
         };
 
         let window_activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            view.window_active = window.is_window_active();
             // Linux can minimize to the taskbar when hiding to the tray is unavailable.
             // Restoring it there must also update the tray menu.
             if cfg!(target_os = "linux")
-                && window.is_window_active()
+                && view.window_active
                 && view.window_ctl.window_hidden.load(Ordering::Acquire)
             {
                 view.window_ctl
@@ -531,6 +764,7 @@ impl DsMasterView {
         });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        let initial_window_active = window.is_window_active();
 
         let mut this = Self {
             engine,
@@ -578,6 +812,8 @@ impl DsMasterView {
             known_sessions: HashMap::new(),
             low_battery_notified: HashSet::new(),
             last_tray_battery: None,
+            window_active: initial_window_active,
+            last_rendered_digest: None,
             window_ctl,
             run_at_startup,
             tray_tx,
@@ -609,15 +845,7 @@ impl DsMasterView {
         this._watch_task = cx.spawn(async move |weak_this, cx| {
             loop {
                 let poll_ms = weak_this
-                    .read_with(cx, |view, _| {
-                        if view.capturing_turbo_button.is_some() {
-                            16
-                        } else if view.recording_hotkey.is_some() {
-                            30
-                        } else {
-                            250
-                        }
-                    })
+                    .read_with(cx, |view, _| view.watch_poll_interval_ms())
                     .unwrap_or(250);
                 cx.background_executor()
                     .timer(Duration::from_millis(poll_ms))
@@ -643,16 +871,33 @@ impl DsMasterView {
                         }
                     }
                     let turbo_capture_changed = view.poll_turbo_button_capture(cx);
-                    let mic_meter_live = view.sync_mic_meter();
+                    let _ = view.sync_mic_meter();
                     view.check_notifications(cx);
                     let cur_tray_batt = view.current_tray_battery();
                     if eng_changed || cur_tray_batt != view.last_tray_battery {
                         view.last_tray_battery = cur_tray_batt;
                         view.sync_tray_state();
                     }
+                    let hidden = view.is_window_minimized_or_hidden();
+                    let telemetry_changed = if hidden {
+                        false
+                    } else if view.window_active {
+                        let digest = view.visible_telemetry_digest();
+                        view.last_rendered_digest != Some(digest)
+                    } else {
+                        // When unfocused (e.g. visible on a second monitor while gaming), avoid
+                        // re-rendering for live stick/button/gyro motion; only refresh if the
+                        // sidebar's connection or battery state changed.
+                        view.last_rendered_digest.is_some_and(|prev| {
+                            let cur = view.visible_telemetry_digest();
+                            prev.sidebar_count != cur.sidebar_count || prev.sidebar != cur.sidebar
+                        })
+                    };
+                    let gyro_frame_ready =
+                        !hidden && view.window_active && gyro_view::has_ready_frame();
                     let integrations_live = view.page == ActivePage::Settings
                         && (view.config.dsu_enabled || view.config.dsx_udp_enabled);
-                    if !view.is_window_minimized_or_hidden()
+                    if !hidden
                         && (hotkey_changed
                             || turbo_capture_changed
                             || eng_changed
@@ -660,8 +905,9 @@ impl DsMasterView {
                             || update_check_changed
                             || update_install_changed
                             || notice_expired
-                            || integrations_live
-                            || mic_meter_live)
+                            || telemetry_changed
+                            || gyro_frame_ready
+                            || integrations_live)
                     {
                         cx.notify();
                     }
@@ -733,6 +979,34 @@ impl DsMasterView {
         for handle in &self.handles {
             self.snapshots.push(handle.read());
         }
+    }
+
+    fn watch_poll_interval_ms(&self) -> u64 {
+        if self.capturing_turbo_button.is_some() {
+            16
+        } else if self.recording_hotkey.is_some() {
+            30
+        } else if !self.is_window_minimized_or_hidden()
+            && self.window_active
+            && !self.handles.is_empty()
+            && self.page.shows_controller_stage()
+        {
+            // Cap live controller telemetry redraw checks to ~60 Hz so 144/240 Hz displays
+            // don't burn CPU/GPU rebuilding the full GPUI tree on every vsync.
+            16
+        } else {
+            250
+        }
+    }
+
+    fn visible_telemetry_digest(&self) -> UiVisibleDigest {
+        build_visible_digest(
+            self.page,
+            self.selected_idx,
+            self.show_raw_sticks,
+            &self.snapshots,
+            self.mic_meter_level(),
+        )
     }
 
     fn poll_hotkey_recording(&mut self, cx: &mut Context<Self>) -> bool {
@@ -8202,6 +8476,8 @@ impl Drop for DsMasterView {
 
 impl Render for DsMasterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut ui_perf = crate::perf::ui_render_scope();
+        self.window_active = window.is_window_active();
         self.sync_from_engine();
         self.read_snapshots();
 
@@ -8222,13 +8498,14 @@ impl Render for DsMasterView {
             self.page_transition = None;
         }
         self.sync_mic_meter();
+        self.last_rendered_digest = Some(self.visible_telemetry_digest());
         let hidden = self.is_window_minimized_or_hidden();
 
-        let should_animate = !hidden
-            && window.is_window_active()
-            && !self.handles.is_empty()
-            && (self.page.shows_controller_stage() || self.page == ActivePage::DeviceInfo);
-        if should_animate || (transition.is_some() && !hidden) {
+        // Only request continuous vsync frames during active page-switch transitions; live
+        // controller telemetry is change-driven from `_watch_task` (capped at ~60 Hz) so idle
+        // controller pages don't rebuild the GPUI tree at 60-240 Hz.
+        if transition.is_some() && !hidden {
+            ui_perf.mark_animated();
             window.request_animation_frame();
         }
 
@@ -8791,6 +9068,91 @@ mod tests {
         assert_eq!(
             detect_newly_pressed_turbo_target(0, held_mask),
             Some(RemappableButton::L1)
+        );
+    }
+
+    #[test]
+    fn visible_digest_skips_unrelated_changes_and_catches_visible_ones() {
+        let base = TelemetrySnapshot {
+            session_id: 1,
+            active: true,
+            battery_percent: 80,
+            battery_status: BatteryStatus::Discharging,
+            polling_hz: 500.0,
+            connected_secs: 42,
+            idle_secs: 3,
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            ..TelemetrySnapshot::default()
+        };
+
+        // Identical snapshot produces identical digest.
+        let d0 = build_visible_digest(ActivePage::Sticks, 0, false, &[base], None);
+        let d1 = build_visible_digest(ActivePage::Sticks, 0, false, &[base], None);
+        assert_eq!(d0, d1);
+
+        // Changing connected_secs/idle_secs does NOT dirty Sticks, Triggers, Lighting, or Audio,
+        // but DOES dirty QuickSettings and DeviceInfo.
+        let mut ticked = base;
+        ticked.connected_secs = 43;
+        ticked.idle_secs = 4;
+        for quiet_page in [
+            ActivePage::Sticks,
+            ActivePage::Triggers,
+            ActivePage::Audio,
+            ActivePage::Lighting,
+            ActivePage::MotionRemap,
+        ] {
+            assert_eq!(
+                build_visible_digest(quiet_page, 0, false, &[base], None),
+                build_visible_digest(quiet_page, 0, false, &[ticked], None),
+                "page {quiet_page:?} should ignore timer ticks"
+            );
+        }
+        assert_ne!(
+            build_visible_digest(ActivePage::QuickSettings, 0, false, &[base], None),
+            build_visible_digest(ActivePage::QuickSettings, 0, false, &[ticked], None),
+        );
+        assert_ne!(
+            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[base], None),
+            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[ticked], None),
+        );
+
+        // Moving a stick dirties controller stage pages, not DeviceInfo.
+        let mut moved = base;
+        moved.left_stick = [200, 128];
+        assert_ne!(
+            build_visible_digest(ActivePage::Sticks, 0, false, &[base], None),
+            build_visible_digest(ActivePage::Sticks, 0, false, &[moved], None),
+        );
+        assert_eq!(
+            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[base], None),
+            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[moved], None),
+        );
+
+        // Quaternion sign flip (-q == q) and sub-threshold noise do not dirty MotionRemap,
+        // while a real rotation does (and does not dirty QuickSettings).
+        let mut flipped = base;
+        flipped.orientation = [-1.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            build_visible_digest(ActivePage::MotionRemap, 0, false, &[base], None),
+            build_visible_digest(ActivePage::MotionRemap, 0, false, &[flipped], None),
+        );
+        let mut tilted = base;
+        let half = (2.0_f32).to_radians() * 0.5;
+        tilted.orientation = [half.cos(), half.sin(), 0.0, 0.0];
+        assert_ne!(
+            build_visible_digest(ActivePage::MotionRemap, 0, false, &[base], None),
+            build_visible_digest(ActivePage::MotionRemap, 0, false, &[tilted], None),
+        );
+        assert_eq!(
+            build_visible_digest(ActivePage::QuickSettings, 0, false, &[base], None),
+            build_visible_digest(ActivePage::QuickSettings, 0, false, &[tilted], None),
+        );
+
+        // Audio mic meter / speaker level changes dirty Audio only.
+        assert_ne!(
+            build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(0)),
+            build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(12)),
         );
     }
 }

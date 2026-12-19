@@ -7,6 +7,7 @@ mod drivers;
 mod emu;
 mod engine;
 mod hid;
+pub(crate) mod perf;
 mod protocol;
 #[cfg_attr(target_os = "linux", path = "startup_linux.rs")]
 mod startup;

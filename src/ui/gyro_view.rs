@@ -10,7 +10,7 @@
 
 mod mesh;
 mod model;
-mod raster;
+pub(crate) mod raster;
 mod texture;
 
 use std::cell::RefCell;
@@ -81,6 +81,8 @@ struct RenderShared {
     job_ready: Condvar,
     /// Newest finished frame with the generation of the job it was rendered for.
     done: Mutex<Option<(u64, Arc<RenderImage>)>>,
+    /// Mirrors `done.is_some()` (updated while holding `done`) for lock-free UI polling.
+    ready: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -125,6 +127,7 @@ impl Drop for ViewportState {
 
 fn render_loop(shared: &RenderShared) {
     let mut renderer = Renderer::new();
+    let mut perf = crate::perf::GyroRenderPerf::new();
     let mut last_render: Option<Instant> = None;
     loop {
         let mut job = {
@@ -146,22 +149,29 @@ fn render_loop(shared: &RenderShared) {
                 job = newer;
             }
         }
-        render_into(shared, &mut renderer, job);
+        render_into(shared, &mut renderer, &mut perf, job);
         last_render = Some(Instant::now());
     }
 }
 
-fn render_into(shared: &RenderShared, renderer: &mut Renderer, job: RenderJob) {
-    let mut rgba = renderer.render(&job.pose, job.w, job.h, job.ss);
-    // GPUI sprites are BGRA.
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    if let Some(buf) = image::RgbaImage::from_raw(job.w, job.h, rgba) {
+fn render_into(
+    shared: &RenderShared,
+    renderer: &mut Renderer,
+    perf: &mut crate::perf::GyroRenderPerf,
+    job: RenderJob,
+) {
+    let start = perf.mark();
+    // GPUI sprites are BGRA; render_bgra fuses the channel order into downsampling.
+    let bgra = renderer.render_bgra(&job.pose, job.w, job.h, job.ss);
+    let after_raster = perf.mark();
+    if let Some(buf) = image::RgbaImage::from_raw(job.w, job.h, bgra) {
         // An unconsumed older frame was never painted, so it can simply be dropped.
         let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-        *shared.done.lock() = Some((job.generation, frame));
+        let mut done = shared.done.lock();
+        *done = Some((job.generation, frame));
+        shared.ready.store(true, Ordering::Release);
     }
+    perf.record_frame(start, after_raster, job.w, job.h, job.ss);
 }
 
 /// Supersampling factor for a `w × h` device-pixel frame: 3× on low-DPI screens, 2× on
@@ -200,7 +210,11 @@ fn paint_model(
         let Some(state) = slot.as_mut() else {
             return;
         };
-        let finished = state.shared.done.lock().take();
+        let finished = {
+            let mut done = state.shared.done.lock();
+            state.shared.ready.store(false, Ordering::Release);
+            done.take()
+        };
         if let Some((generation, next)) = finished {
             state.image_generation = generation;
             if let Some(old) = state.image.replace(next) {
@@ -210,7 +224,9 @@ fn paint_model(
         let unchanged = state
             .requested
             .is_some_and(|(p, rw, rh)| rw == w && rh == h && same_pose(&p, &pose));
-        if !unchanged {
+        if unchanged {
+            crate::perf::record_gyro_pose_skipped();
+        } else {
             state.posted_generation += 1;
             state.requested = Some((pose, w, h));
             *state.shared.job.lock() = Some(RenderJob {
@@ -259,6 +275,18 @@ thread_local! {
     // frame is the face-on pose, which is where the next visit starts).
     static VIEWPORTS: [RefCell<Option<ViewportState>>; 2] =
         const { [RefCell::new(None), RefCell::new(None)] };
+}
+
+/// Returns `true` if either 3D render worker has a finished frame waiting to be painted.
+/// Wait-free; called from the UI thread's watch loop.
+pub fn has_ready_frame() -> bool {
+    VIEWPORTS.with(|cells| {
+        cells.iter().any(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|s| s.shared.ready.load(Ordering::Acquire))
+        })
+    })
 }
 
 /// Drops both viewports: their render threads, the model and frame buffers (~45 MB each once

@@ -22,33 +22,116 @@ pub struct Texture {
     pub texels: Vec<[u8; 4]>,
 }
 
+#[inline(always)]
+fn clamp_tex_coord(x: f32, max_f: f32) -> f32 {
+    if !(x > 0.0) {
+        0.0
+    } else if x > max_f {
+        max_f
+    } else {
+        x
+    }
+}
+
 impl Texture {
+    /// Returns `true` if any texel has a non-zero lightbar emission mask in its alpha channel.
+    pub fn has_emission(&self) -> bool {
+        self.texels.iter().any(|p| p[3] != 0)
+    }
+
     /// Bilinear lookup with edge clamping (`u`, `v` in texels; texel centres at `+0.5`).
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> [u8; 4] {
-        let max_x = self.w as i32 - 1;
-        let max_y = self.h as i32 - 1;
-        let fx = u - 0.5;
-        let fy = v - 0.5;
-        let x0f = fx.floor();
-        let y0f = fy.floor();
-        // 8-bit fixed-point weights keep the per-pixel cost low.
-        let tx = ((fx - x0f) * 256.0) as u32;
-        let ty = ((fy - y0f) * 256.0) as u32;
-        let x0 = (x0f as i32).clamp(0, max_x) as usize;
-        let x1 = (x0f as i32 + 1).clamp(0, max_x) as usize;
-        let y0 = (y0f as i32).clamp(0, max_y) as usize;
-        let y1 = (y0f as i32 + 1).clamp(0, max_y) as usize;
         let w = self.w as usize;
-        let (a, b) = (self.texels[y0 * w + x0], self.texels[y0 * w + x1]);
-        let (c, d) = (self.texels[y1 * w + x0], self.texels[y1 * w + x1]);
-        let mut out = [0u8; 4];
-        for i in 0..4 {
-            let top = a[i] as u32 * (256 - tx) + b[i] as u32 * tx;
-            let bot = c[i] as u32 * (256 - tx) + d[i] as u32 * tx;
-            out[i] = ((top * (256 - ty) + bot * ty) >> 16) as u8;
-        }
-        out
+        let h = self.h as usize;
+        debug_assert!(w > 0 && h > 0 && self.texels.len() >= w * h);
+        let max_x = w - 1;
+        let max_y = h - 1;
+        // Clamp to [0, max] before truncating so non-negative cast equals floor and NaN → 0.
+        let fx = clamp_tex_coord(u - 0.5, max_x as f32);
+        let fy = clamp_tex_coord(v - 0.5, max_y as f32);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let y1 = (y0 + 1).min(max_y);
+        let tx = ((fx - x0 as f32) * 256.0) as u64;
+        let ty = ((fy - y0 as f32) * 256.0) as u64;
+        let row0 = y0 * w;
+        let row1 = y1 * w;
+        // SAFETY: x0, x1 <= w - 1 and y0, y1 <= h - 1, and texels.len() >= w * h.
+        let (a, b, c, d) = unsafe {
+            let ptr = self.texels.as_ptr();
+            (
+                *ptr.add(row0 + x0),
+                *ptr.add(row0 + x1),
+                *ptr.add(row1 + x0),
+                *ptr.add(row1 + x1),
+            )
+        };
+        let itx = 256 - tx;
+        let ity = 256 - ty;
+        let rb_top = ((a[0] as u64) | ((a[2] as u64) << 32)) * itx
+            + ((b[0] as u64) | ((b[2] as u64) << 32)) * tx;
+        let rb_bot = ((c[0] as u64) | ((c[2] as u64) << 32)) * itx
+            + ((d[0] as u64) | ((d[2] as u64) << 32)) * tx;
+        let rb = rb_top * ity + rb_bot * ty;
+
+        let ga_top = ((a[1] as u64) | ((a[3] as u64) << 32)) * itx
+            + ((b[1] as u64) | ((b[3] as u64) << 32)) * tx;
+        let ga_bot = ((c[1] as u64) | ((c[3] as u64) << 32)) * itx
+            + ((d[1] as u64) | ((d[3] as u64) << 32)) * tx;
+        let ga = ga_top * ity + ga_bot * ty;
+
+        [
+            (rb >> 16) as u8,
+            (ga >> 16) as u8,
+            (rb >> 48) as u8,
+            (ga >> 48) as u8,
+        ]
+    }
+
+    /// Bilinear RGB lookup skipping the emission alpha channel (for textures with no emission
+    /// or when the lightbar is off).
+    #[inline]
+    pub fn sample_rgb(&self, u: f32, v: f32) -> [u8; 3] {
+        let w = self.w as usize;
+        let h = self.h as usize;
+        debug_assert!(w > 0 && h > 0 && self.texels.len() >= w * h);
+        let max_x = w - 1;
+        let max_y = h - 1;
+        let fx = clamp_tex_coord(u - 0.5, max_x as f32);
+        let fy = clamp_tex_coord(v - 0.5, max_y as f32);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let y1 = (y0 + 1).min(max_y);
+        let tx = ((fx - x0 as f32) * 256.0) as u64;
+        let ty = ((fy - y0 as f32) * 256.0) as u64;
+        let row0 = y0 * w;
+        let row1 = y1 * w;
+        // SAFETY: x0, x1 <= w - 1 and y0, y1 <= h - 1, and texels.len() >= w * h.
+        let (a, b, c, d) = unsafe {
+            let ptr = self.texels.as_ptr();
+            (
+                *ptr.add(row0 + x0),
+                *ptr.add(row0 + x1),
+                *ptr.add(row1 + x0),
+                *ptr.add(row1 + x1),
+            )
+        };
+        let itx = 256 - tx;
+        let ity = 256 - ty;
+        let rb_top = ((a[0] as u64) | ((a[2] as u64) << 32)) * itx
+            + ((b[0] as u64) | ((b[2] as u64) << 32)) * tx;
+        let rb_bot = ((c[0] as u64) | ((c[2] as u64) << 32)) * itx
+            + ((d[0] as u64) | ((d[2] as u64) << 32)) * tx;
+        let rb = rb_top * ity + rb_bot * ty;
+
+        let g_top = (a[1] as u32) * (itx as u32) + (b[1] as u32) * (tx as u32);
+        let g_bot = (c[1] as u32) * (itx as u32) + (d[1] as u32) * (tx as u32);
+        let g = (g_top * (ity as u32) + g_bot * (ty as u32)) >> 16;
+
+        [(rb >> 16) as u8, g as u8, (rb >> 48) as u8]
     }
 }
 
