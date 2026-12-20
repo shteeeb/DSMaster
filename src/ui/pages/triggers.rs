@@ -302,10 +302,19 @@ impl DsMasterView {
             .iter()
             .position(|&(_, th)| th == profile.triggers.hair_trigger)
             .unwrap_or(0);
-        let hair_seg = SpSegmentedControl::new(
-            "tp-l2-hair-seg",
-            HAIR_TRIGGER_STEPS.iter().map(|(l, _)| *l).collect(),
-        )
+        let hair_labels = || -> Vec<SharedString> {
+            HAIR_TRIGGER_STEPS
+                .iter()
+                .map(|&(l, th)| {
+                    if th == 255 {
+                        t("triggers-hair-full")
+                    } else {
+                        SharedString::from(l)
+                    }
+                })
+                .collect()
+        };
+        let hair_seg = SpSegmentedControl::new("tp-l2-hair-seg", hair_labels())
         .selected(hair_idx)
         .on_select({
             let view = view_weak.clone();
@@ -365,10 +374,7 @@ impl DsMasterView {
                 .iter()
                 .position(|&(_, th)| th == profile.right_trigger_tuning.hair_trigger)
                 .unwrap_or(0);
-            let r2_hair_seg = SpSegmentedControl::new(
-                "tp-r2-hair-seg",
-                HAIR_TRIGGER_STEPS.iter().map(|(l, _)| *l).collect(),
-            )
+            let r2_hair_seg = SpSegmentedControl::new("tp-r2-hair-seg", hair_labels())
             .selected(r2_hair_idx)
             .on_select({
                 let view = view_weak.clone();

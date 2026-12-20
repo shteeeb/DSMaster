@@ -336,3 +336,27 @@ motion-inspector-kb-section = Klavye, medya ve makro eylemi
 motion-inspector-quick-hk = Hızlı kısayollar (Discord susturma/sağırlaştırma, F13–F16, ekran yakalama, değiştiriciler)
 motion-inspector-media-keys = Medya tuşları
 motion-inspector-macro-seq = Makro dizisi
+
+# Hassas tetik tam adımı, tepki eğrisi etiketi, 3B jiroskop sahnesi ve kayıt bildirimleri
+triggers-hair-full = Tam
+sticks-curve-in-out = Giriş → Çıkış
+
+gyro-stage-live-orientation = Canlı yönelim
+gyro-stage-recenter = Ortala
+gyro-stage-pitch = Eğim (Pitch)
+gyro-stage-yaw = Sapma (Yaw)
+gyro-stage-roll = Yuvarlanma (Roll)
+gyro-stage-rotation-rate = Dönüş hızı
+gyro-stage-gravity = Yerçekimi
+gyro-stage-hint = Ortala, sapmayı sıfırlar ve hizalar. Jiroskop kaymasını yeniden öğrenmek için kontrolcüyü kısa süre sabit bırakın.
+gyro-stage-connect-hint = USB veya Bluetooth ile bir DualSense bağlayın
+
+notice-connect-first = Önce bir kontrolcü bağlayın
+notice-controller-disconnected = Kontrolcü bağlantısı kesildi
+notice-turbo-set = Turbo tuşu { $button } olarak ayarlandı
+notice-button-selection-cancelled = Tuş seçimi iptal edildi
+notice-hotkey-cancelled = Kısayol kaydı iptal edildi
+notice-hotkey-bound = { $button } → { $combo } atandı
+notice-macro-step-added = { $button } için { $step }. makro adımı eklendi: { $combo }
+notice-macro-full = Makro dolu (en fazla 8 adım)
+notice-config-save-failed = Yapılandırma kaydedilemedi: { $err }

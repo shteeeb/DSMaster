@@ -1999,7 +1999,7 @@ impl DsMasterView {
             return;
         }
         let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
-            self.set_status_notice("Connect a controller first", Some(NOTICE_ERROR_TTL));
+            self.set_status_notice(crate::i18n::t_str("notice-connect-first"), Some(NOTICE_ERROR_TTL));
             cx.notify();
             return;
         };
@@ -2018,7 +2018,10 @@ impl DsMasterView {
         }
         let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
             self.capturing_turbo_button = None;
-            self.set_status_notice("Controller disconnected", Some(NOTICE_ERROR_TTL));
+            self.set_status_notice(
+                crate::i18n::t_str("notice-controller-disconnected"),
+                Some(NOTICE_ERROR_TTL),
+            );
             return true;
         };
         let cur_mask = turbo_targets_pressed_mask(&snap);
@@ -2028,7 +2031,7 @@ impl DsMasterView {
             self.config.settings_mut_for(self.edit_mac()).turbo.target = btn;
             self.commit_config(cx);
             self.set_status_notice(
-                format!("Turbo button set to {}", btn.label()),
+                crate::i18n::t_args_str("notice-turbo-set", &[("button", btn.label().into())]),
                 Some(NOTICE_TTL),
             );
             return true;
@@ -2069,7 +2072,10 @@ impl DsMasterView {
         }
         if ev.keystroke.key.eq_ignore_ascii_case("escape") && self.recording_hotkey.is_none() {
             if self.capturing_turbo_button.take().is_some() {
-                self.set_status_notice("Button selection cancelled", Some(NOTICE_TTL));
+                self.set_status_notice(
+                    crate::i18n::t_str("notice-button-selection-cancelled"),
+                    Some(NOTICE_TTL),
+                );
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -2151,7 +2157,7 @@ impl DsMasterView {
         };
         match res {
             Err(()) => {
-                self.set_status_notice("Hotkey recording cancelled", Some(NOTICE_TTL));
+                self.set_status_notice(crate::i18n::t_str("notice-hotkey-cancelled"), Some(NOTICE_TTL));
                 true
             }
             Ok((vk, modifiers)) => {
@@ -2172,7 +2178,13 @@ impl DsMasterView {
                         );
                         self.commit_config(cx);
                         self.set_status_notice(
-                            format!("Bound {} → {label}", src.label()),
+                            crate::i18n::t_args_str(
+                                "notice-hotkey-bound",
+                                &[
+                                    ("button", src.label().into()),
+                                    ("combo", label.as_str().into()),
+                                ],
+                            ),
                             Some(NOTICE_TTL),
                         );
                     }
@@ -2195,12 +2207,19 @@ impl DsMasterView {
                                 .set(src, ButtonAction::Macro { steps, len: len as u8 });
                             self.commit_config(cx);
                             self.set_status_notice(
-                                format!("Added macro step {len}: {label} to {}", src.label()),
+                                crate::i18n::t_args_str(
+                                    "notice-macro-step-added",
+                                    &[
+                                        ("step", len.into()),
+                                        ("combo", label.as_str().into()),
+                                        ("button", src.label().into()),
+                                    ],
+                                ),
                                 Some(NOTICE_TTL),
                             );
                         } else {
                             self.set_status_notice(
-                                "Macro is full (max 8 steps)",
+                                crate::i18n::t_str("notice-macro-full"),
                                 Some(NOTICE_ERROR_TTL),
                             );
                         }
@@ -2314,7 +2333,13 @@ impl DsMasterView {
             engine.apply_config(&self.config);
         }
         if let Err(err) = save_config(&self.config) {
-            self.set_status_notice(format!("Failed to save config: {err}"), Some(NOTICE_ERROR_TTL));
+            self.set_status_notice(
+                crate::i18n::t_args_str(
+                    "notice-config-save-failed",
+                    &[("err", err.to_string().into())],
+                ),
+                Some(NOTICE_ERROR_TTL),
+            );
         }
         self.sync_tray_state();
         cx.notify();

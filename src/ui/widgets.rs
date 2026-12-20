@@ -444,7 +444,7 @@ pub fn response_curve_chart(raw: [u8; 2], tuning: StickTuning, theme: &Theme) ->
                     div()
                         .text_xs()
                         .text_color(color(t.text_muted))
-                        .child("In → Out"),
+                        .child(crate::i18n::t("sticks-curve-in-out")),
                 )
                 .child(
                     div()

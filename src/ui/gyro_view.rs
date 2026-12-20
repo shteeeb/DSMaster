@@ -365,7 +365,7 @@ pub fn paint_flat_model(
 }
 
 /// Attitude readout cell inside the flattened Live orientation panel.
-fn readout_cell(label: &'static str, value: SharedString, theme: &Theme) -> Div {
+fn readout_cell(label: impl Into<SharedString>, value: SharedString, theme: &Theme) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -379,7 +379,7 @@ fn readout_cell(label: &'static str, value: SharedString, theme: &Theme) -> Div 
                 .text_xs()
                 .text_color(color(theme.text_muted))
                 .whitespace_nowrap()
-                .child(label),
+                .child(label.into()),
         )
         .child(
             div()
@@ -401,7 +401,7 @@ fn display_deg(rad: f32) -> f32 {
 fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Div {
     let session_id = snap.session_id;
     let recenter = SpActionButton::new("gyro3d-recenter")
-        .label("Recenter")
+        .label(crate::i18n::t("gyro-stage-recenter"))
         .small()
         .disabled(!connected)
         .on_click(move |_, _| request_recenter(session_id));
@@ -443,7 +443,7 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Di
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color(theme.text_primary))
                         .whitespace_nowrap()
-                        .child("Live orientation"),
+                        .child(crate::i18n::t("gyro-stage-live-orientation")),
                 )
                 .child(recenter),
         )
@@ -462,19 +462,19 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Di
                         .w_full()
                         .flex()
                         .child(readout_cell(
-                            "Pitch",
+                            crate::i18n::t("gyro-stage-pitch"),
                             fmt(format!("{:+.0}°", display_deg(pitch))),
                             theme,
                         ))
                         .child(v_div())
                         .child(readout_cell(
-                            "Yaw",
+                            crate::i18n::t("gyro-stage-yaw"),
                             fmt(format!("{:+.0}°", display_deg(yaw))),
                             theme,
                         ))
                         .child(v_div())
                         .child(readout_cell(
-                            "Roll",
+                            crate::i18n::t("gyro-stage-roll"),
                             fmt(format!("{:+.0}°", display_deg(roll))),
                             theme,
                         )),
@@ -485,13 +485,13 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Di
                         .w_full()
                         .flex()
                         .child(readout_cell(
-                            "Rotation rate",
+                            crate::i18n::t("gyro-stage-rotation-rate"),
                             fmt(format!("{rate:.0} °/s")),
                             theme,
                         ))
                         .child(v_div())
                         .child(readout_cell(
-                            "Gravity",
+                            crate::i18n::t("gyro-stage-gravity"),
                             fmt(format!("{gravity:.2} g")),
                             theme,
                         )),
@@ -501,7 +501,7 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Di
             div()
                 .text_xs()
                 .text_color(color(theme.text_secondary))
-                .child("Recenter zeroes yaw and re-levels. Rest the controller briefly to re-learn gyro drift."),
+                .child(crate::i18n::t("gyro-stage-hint")),
         )
 }
 
@@ -601,7 +601,7 @@ pub fn orbit_stage(
                         .text_size(px(13.0))
                         .text_color(color(theme.text_muted))
                         .whitespace_nowrap()
-                        .child("Connect a DualSense over USB or Bluetooth"),
+                        .child(crate::i18n::t("gyro-stage-connect-hint")),
                 ),
         );
     }

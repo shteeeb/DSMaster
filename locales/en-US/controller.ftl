@@ -336,3 +336,27 @@ motion-inspector-kb-section = Keyboard, media & macro action
 motion-inspector-quick-hk = Quick hotkeys (Discord mute/deafen, F13–F16, capture, modifiers)
 motion-inspector-media-keys = Media keys
 motion-inspector-macro-seq = Macro sequence
+
+# Hair-trigger full step, response curve legend, 3D gyro stage, and recording notices
+triggers-hair-full = Full
+sticks-curve-in-out = In → Out
+
+gyro-stage-live-orientation = Live orientation
+gyro-stage-recenter = Recenter
+gyro-stage-pitch = Pitch
+gyro-stage-yaw = Yaw
+gyro-stage-roll = Roll
+gyro-stage-rotation-rate = Rotation rate
+gyro-stage-gravity = Gravity
+gyro-stage-hint = Recenter zeroes yaw and re-levels. Rest the controller briefly to re-learn gyro drift.
+gyro-stage-connect-hint = Connect a DualSense over USB or Bluetooth
+
+notice-connect-first = Connect a controller first
+notice-controller-disconnected = Controller disconnected
+notice-turbo-set = Turbo button set to { $button }
+notice-button-selection-cancelled = Button selection cancelled
+notice-hotkey-cancelled = Hotkey recording cancelled
+notice-hotkey-bound = Bound { $button } → { $combo }
+notice-macro-step-added = Added macro step { $step }: { $combo } to { $button }
+notice-macro-full = Macro is full (max 8 steps)
+notice-config-save-failed = Failed to save config: { $err }
