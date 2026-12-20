@@ -143,10 +143,11 @@ impl DsMasterView {
                         .selected(active)
                         .on_click({
                             let view = view_weak.clone();
-                            move |_, cx| {
+                            move |window, cx| {
                                 let _ = view.update(cx, |this, cx| {
                                     this.selected_idx = idx;
                                     this.sync_picker_hsv();
+                                    this.sync_theme(window.appearance(), cx);
                                     cx.notify();
                                 });
                             }

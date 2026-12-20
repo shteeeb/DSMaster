@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::engine::profiles_store::ControllerAppearance;
 use crate::protocol::{BatteryStatus, Transport};
+use crate::ui::theme::Theme;
 
 // OS presentation of the rendered banner + chime playback (layered window + PlaySound on
 // Windows; see `toast/sys_linux.rs` for Linux).
@@ -100,6 +101,51 @@ pub enum ToastKind {
     LowBattery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastPalette {
+    pub is_dark: bool,
+    pub bg_top: u32,
+    pub bg_bot: u32,
+    pub title: u32,
+    pub muted: u32,
+    pub batt_well: u32,
+    pub batt_high: u32,
+    pub positive: u32,
+    pub notice: u32,
+    pub negative: u32,
+    pub border: u32,
+}
+
+impl ToastPalette {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            is_dark: theme.is_dark,
+            bg_top: if theme.is_dark {
+                theme.bg_panel
+            } else {
+                theme.gray_25
+            },
+            bg_bot: theme.bg_canvas,
+            title: theme.text_heading,
+            muted: theme.text_secondary,
+            batt_well: if theme.is_dark {
+                theme.gray_25
+            } else {
+                theme.gray_200
+            },
+            batt_high: theme.text_primary,
+            positive: theme.positive,
+            notice: theme.notice,
+            negative: theme.negative,
+            border: if theme.is_dark {
+                theme.gray_400
+            } else {
+                theme.border_divider
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastPayload {
     pub is_edge: bool,
@@ -116,8 +162,8 @@ pub struct ToastPayload {
     pub sound_volume_percent: u8,
     /// Visual scale percentage (50..=200, default 100).
     pub scale_percent: u16,
-    /// Active DSMaster palette (`true` = Midnight Slate Dark, `false` = Daylight Light).
-    pub is_dark: bool,
+    /// Surface & status colors matching the active DSMaster palette.
+    pub palette: ToastPalette,
 }
 
 #[cfg(windows)]
@@ -198,65 +244,24 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
         "DualSense"
     };
 
-    // Midnight Slate (Dark) vs Daylight (Light) Spectrum SVG palette tokens.
-    let (
-        bg_top,
-        bg_bot,
-        shadow_op,
-        title_col,
-        muted_col,
-        divider_col,
-        divider_op,
-        batt_well,
-        batt_stroke,
-        batt_high_fill,
-        batt_pos_fill,
-        batt_warn_fill,
-        batt_neg_fill,
-        low_sub_col,
-        neutral_border,
-        neutral_border_op,
-        neg_border_op,
-    ) = if payload.is_dark {
-        (
-            "#181B22",
-            "#111319",
-            "0.46",
-            "#F0F2F7",
-            "#A8B0C2",
-            "#FFFFFF",
-            "0.18",
-            "#0D0F14",
-            "#A8B0C2",
-            "#DCE1EC",
-            "#38C985",
-            "#EAB308",
-            "#F87171",
-            "#FCA5A5",
-            "#384052",
-            "0.95",
-            "0.52",
-        )
+    // Surface & status tokens derived from the active DSMaster palette.
+    let p = payload.palette;
+    let bg_top = format!("#{:06X}", p.bg_top);
+    let bg_bot = format!("#{:06X}", p.bg_bot);
+    let title_col = format!("#{:06X}", p.title);
+    let muted_col = format!("#{:06X}", p.muted);
+    let batt_well = format!("#{:06X}", p.batt_well);
+    let batt_stroke = format!("#{:06X}", p.muted);
+    let batt_high_fill = format!("#{:06X}", p.batt_high);
+    let batt_pos_fill = format!("#{:06X}", p.positive);
+    let batt_warn_fill = format!("#{:06X}", p.notice);
+    let batt_neg_fill = format!("#{:06X}", p.negative);
+    let low_sub_col = format!("#{:06X}", p.negative);
+    let neutral_border = format!("#{:06X}", p.border);
+    let (shadow_op, divider_col, divider_op, neutral_border_op, neg_border_op) = if p.is_dark {
+        ("0.46", "#FFFFFF", "0.18", "0.95", "0.52")
     } else {
-        (
-            "#FFFFFF",
-            "#F6F8FB",
-            "0.22",
-            "#151821",
-            "#545C70",
-            "#151821",
-            "0.14",
-            "#E6EAF2",
-            "#545C70",
-            "#1D222E",
-            "#168F59",
-            "#B4690E",
-            "#D92D20",
-            "#B42318",
-            "#CBD2E0",
-            "1.0",
-            "0.65",
-        )
+        ("0.22", "#151821", "0.14", "1.0", "0.65")
     };
 
     let (pill_stroke, pill_stroke_opacity, text_block, battery_block) = match payload.kind {
@@ -265,13 +270,13 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
             let charging = matches!(payload.battery_status, BatteryStatus::Charging);
             let pct = payload.battery_percent.unwrap_or(0).min(100);
             let fill_color = if charging {
-                batt_pos_fill
+                batt_pos_fill.as_str()
             } else if pct > 40 {
-                batt_high_fill
+                batt_high_fill.as_str()
             } else if pct > 20 {
-                batt_warn_fill
+                batt_warn_fill.as_str()
             } else {
-                batt_neg_fill
+                batt_neg_fill.as_str()
             };
             let fill_w = (pct as f32 / 100.0 * 24.0).clamp(0.0, 24.0);
             let pct_label = match payload.battery_status {
@@ -430,7 +435,7 @@ pub fn render_toast_square_icon(payload: &ToastPayload, size: u32) -> Option<(u3
         ToastKind::Disconnected => "#525866".to_owned(),
         ToastKind::LowBattery => "#ef4444".to_owned(),
     };
-    let badge_bg = if payload.is_dark { "#141821" } else { "#F6F8FB" };
+    let badge_bg = format!("#{:06X}", payload.palette.bg_top);
     let bg_svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
             <rect x="2" y="2" width="{w}" height="{w}" rx="{r}" fill="{badge_bg}" stroke="{accent}" stroke-opacity="0.65" stroke-width="2.5"/>
@@ -528,7 +533,7 @@ mod tests {
                     play_sound: false,
                     sound_volume_percent: 100,
                     scale_percent: 100,
-                    is_dark: true,
+                    palette: ToastPalette::from_theme(&Theme::dark()),
                 };
                 let pm = render_toast_pixmap(&payload, 1.0).expect("toast pixmap should render");
                 assert_eq!(pm.width(), CANVAS_W as u32);
@@ -542,6 +547,7 @@ mod tests {
 
     #[test]
     fn low_battery_banner_svg_contains_warning_text_and_accent() {
+        let dark_theme = Theme::dark();
         let edge_payload = ToastPayload {
             is_edge: true,
             appearance: ControllerAppearance::AutoWhite,
@@ -553,14 +559,15 @@ mod tests {
             play_sound: false,
             sound_volume_percent: 100,
             scale_percent: 100,
-            is_dark: true,
+            palette: ToastPalette::from_theme(&dark_theme),
         };
         let edge_svg = build_banner_svg(&edge_payload);
         assert!(edge_svg.contains("DualSense Edge Low Battery"));
         assert!(edge_svg.contains("Connect USB to charge"));
         assert!(edge_svg.contains("15%"));
-        assert!(edge_svg.contains("#F87171"));
+        assert!(edge_svg.contains(&format!("#{:06X}", dark_theme.negative)));
 
+        let light_theme = Theme::light();
         let std_payload = ToastPayload {
             is_edge: false,
             appearance: ControllerAppearance::AutoWhite,
@@ -572,13 +579,13 @@ mod tests {
             play_sound: false,
             sound_volume_percent: 100,
             scale_percent: 100,
-            is_dark: false,
+            palette: ToastPalette::from_theme(&light_theme),
         };
         let std_svg = build_banner_svg(&std_payload);
         assert!(std_svg.contains("DualSense Low Battery"));
         assert!(std_svg.contains("Connect USB to charge"));
         assert!(std_svg.contains("10%"));
-        assert!(std_svg.contains("#D92D20"));
+        assert!(std_svg.contains(&format!("#{:06X}", light_theme.negative)));
         assert!(std_svg.contains("#FFFFFF"));
         let light_pm = render_toast_pixmap(&std_payload, 1.0).expect("light toast renders");
         assert_eq!(light_pm.width(), CANVAS_W as u32);

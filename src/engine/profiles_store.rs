@@ -29,6 +29,111 @@ impl ThemeMode {
     }
 }
 
+/// Curated surface color palette paired across Dark and Light modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemePalette {
+    #[default]
+    Graphite,
+    MidnightSlate,
+    Catppuccin,
+    Obsidian,
+}
+
+impl ThemePalette {
+    pub const ALL: [Self; 4] = [
+        Self::Graphite,
+        Self::MidnightSlate,
+        Self::Catppuccin,
+        Self::Obsidian,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MidnightSlate => "Midnight Slate",
+            Self::Graphite => "Graphite",
+            Self::Catppuccin => "Catppuccin",
+            Self::Obsidian => "Obsidian",
+        }
+    }
+
+    /// Variant tag displayed alongside the palette name for the active Dark/Light polarity.
+    pub fn variant_label(self, is_dark: bool) -> &'static str {
+        match (self, is_dark) {
+            (Self::MidnightSlate, true) => "Slate",
+            (Self::MidnightSlate, false) => "Daylight",
+            (Self::Graphite, true) => "Dark",
+            (Self::Graphite, false) => "Light",
+            (Self::Catppuccin, true) => "Mocha",
+            (Self::Catppuccin, false) => "Latte",
+            (Self::Obsidian, true) => "OLED",
+            (Self::Obsidian, false) => "Paper",
+        }
+    }
+
+    /// Full display name for status badges (e.g. `"Catppuccin Mocha"`, `"Daylight"`).
+    pub fn full_label(self, is_dark: bool) -> &'static str {
+        match (self, is_dark) {
+            (Self::MidnightSlate, true) => "Midnight Slate",
+            (Self::MidnightSlate, false) => "Daylight",
+            (Self::Graphite, true) => "Graphite Dark",
+            (Self::Graphite, false) => "Graphite Light",
+            (Self::Catppuccin, true) => "Catppuccin Mocha",
+            (Self::Catppuccin, false) => "Catppuccin Latte",
+            (Self::Obsidian, true) => "Obsidian OLED",
+            (Self::Obsidian, false) => "Paper Light",
+        }
+    }
+
+    /// Signature default accent used when `ThemeAccent::PaletteDefault` is selected.
+    pub fn default_accent(self) -> ThemeAccent {
+        match self {
+            Self::MidnightSlate => ThemeAccent::Teal,
+            Self::Graphite => ThemeAccent::Cobalt,
+            Self::Catppuccin => ThemeAccent::Mauve,
+            Self::Obsidian => ThemeAccent::Emerald,
+        }
+    }
+}
+
+/// Curated accent preference persisted in `AppConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeAccent {
+    #[default]
+    PaletteDefault,
+    Teal,
+    Cobalt,
+    Mauve,
+    Amber,
+    Coral,
+    Emerald,
+    MatchLightbar,
+}
+
+impl ThemeAccent {
+    /// The 6 manually selectable curated swatch presets.
+    pub const SWATCHES: [Self; 6] = [
+        Self::Teal,
+        Self::Cobalt,
+        Self::Mauve,
+        Self::Amber,
+        Self::Coral,
+        Self::Emerald,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PaletteDefault => "Default",
+            Self::Teal => "Glacial Teal",
+            Self::Cobalt => "Cobalt",
+            Self::Mauve => "Mauve",
+            Self::Amber => "Amber",
+            Self::Coral => "Coral",
+            Self::Emerald => "Emerald",
+            Self::MatchLightbar => "Lightbar",
+        }
+    }
+}
+
 /// Selects which DualSense SVG artwork to display in custom notification popups.
 /// `AutoWhite` and `AutoBlack` automatically match DualSense vs DualSense Edge from USB/BT PID;
 /// manual variants let the user override both model and shell color.
@@ -158,6 +263,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme_mode: ThemeMode,
     #[serde(default)]
+    pub theme_palette: ThemePalette,
+    #[serde(default)]
+    pub theme_accent: ThemeAccent,
+    #[serde(default)]
     pub reduce_motion: bool,
     #[serde(default)]
     pub bt_idle_disconnect_mins: u16,
@@ -204,6 +313,8 @@ impl Default for AppConfig {
             popup_scale_percent: 100,
             controller_appearance: ControllerAppearance::AutoWhite,
             theme_mode: ThemeMode::Dark,
+            theme_palette: ThemePalette::Graphite,
+            theme_accent: ThemeAccent::PaletteDefault,
             reduce_motion: false,
             bt_idle_disconnect_mins: 0,
             dsu_enabled: false,
@@ -497,6 +608,8 @@ auto_switch_profiles = true
         assert!(!parsed.start_minimized);
         assert!(parsed.auto_check_updates);
         assert_eq!(parsed.theme_mode, ThemeMode::Dark);
+        assert_eq!(parsed.theme_palette, ThemePalette::Graphite);
+        assert_eq!(parsed.theme_accent, ThemeAccent::PaletteDefault);
         assert!(!parsed.reduce_motion);
     }
 

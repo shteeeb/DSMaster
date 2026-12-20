@@ -1,28 +1,291 @@
 use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, App, BoxShadow, Context, Div, ElementId, FontWeight, IntoElement,
+    RenderOnce, SharedString, Window, div, ease_out_quint, point, prelude::*, px,
+};
 
 use super::page_header;
 use crate::drivers::{DriverInstallPhase, DriverKind};
 use crate::engine::Engine;
 use crate::engine::profiles_store::{
-    AppConfig, ControllerAppearance, ThemeMode, config_path, load_config, open_config_dir,
-    save_config,
+    AppConfig, ControllerAppearance, ThemeAccent, ThemeMode, ThemePalette, config_path,
+    load_config, open_config_dir, save_config,
 };
 use crate::protocol::Transport;
 use crate::startup::set_run_at_startup;
 use crate::ui::platform_text;
 use crate::ui::spectrum::{
     MotionPrefs, SpActionButton, SpActionGroup, SpButton, SpDivider, SpInlineAlert, SpPicker,
-    SpSection, SpSegmentedControl, SpSettingRow, SpSlider, SpStatusLight, SpSwitch, SpTabItem,
-    SpTabs, StatusTone,
+    SpSection, SpSegmentedControl, SpSettingRow, SpSlider, SpStatusLight, SpSwatch, SpSwitch,
+    SpTabItem, SpTabs, StatusTone, motion::lerp_color,
 };
-use crate::ui::theme::{FONT_MONO, Theme, color};
+use crate::ui::theme::{FONT_MONO, Theme, color, color_alpha, hsla_alpha, rgb_to_u32};
+use crate::ui::widgets::text_tooltip;
 use crate::ui::{
     ActiveSlider, DsMasterView, NOTICE_ERROR_TTL, NOTICE_TTL, SettingsTab,
     format_connected_notification_body, native_window, toast,
 };
 use crate::updater::{CURRENT_VERSION, open_release_url};
+
+struct PaletteCardAnimState {
+    last_selected: bool,
+    anim_gen: u64,
+}
+
+type PaletteCardClick = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Miniature DSMaster app-preview card for selecting a [`ThemePalette`] with a crisp
+/// Spectrum selection-ring and indicator-dot animation (`140ms`, `ease_out_quint`).
+#[derive(IntoElement)]
+struct PalettePreviewCard {
+    id: ElementId,
+    palette: ThemePalette,
+    card_theme: Theme,
+    selected: bool,
+    on_click: PaletteCardClick,
+}
+
+impl RenderOnce for PalettePreviewCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let reduced = MotionPrefs::reduced(cx);
+        let card_id = self.id.clone();
+        let card_theme = self.card_theme;
+        let selected = self.selected;
+        let palette = self.palette;
+        let on_click = self.on_click;
+
+        let state_key = ElementId::NamedChild(Box::new(card_id.clone()), "pal-sel".into());
+        let state = window.use_keyed_state(state_key, cx, |_, _| PaletteCardAnimState {
+            last_selected: selected,
+            anim_gen: 0,
+        });
+        let anim_gen = state.update(cx, |s, _| {
+            if s.last_selected != selected {
+                s.last_selected = selected;
+                s.anim_gen = s.anim_gen.wrapping_add(1).max(1);
+            }
+            s.anim_gen
+        });
+
+        let build_card = move |p: f32| {
+            let p = p.clamp(0.0, 1.0);
+            let border_col = lerp_color(card_theme.border_divider, card_theme.accent_default, p);
+            let ring_alpha = (p * 255.0).round().clamp(0.0, 255.0) as u8;
+            let dot_size = (6.0 * p).max(0.0);
+
+            div()
+                .id(card_id.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(color(card_theme.bg_canvas))
+                .border_1()
+                .border_color(color(border_col))
+                .when(p > 0.02, |d| {
+                    d.shadow(vec![BoxShadow {
+                        color: hsla_alpha(card_theme.accent_default, ring_alpha),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(0.0),
+                        spread_radius: px(1.0 * p),
+                    }])
+                })
+                .when(!selected, |d| {
+                    d.hover(|s| s.border_color(color(card_theme.border_field)))
+                })
+                .cursor_pointer()
+                .on_click({
+                    let on_click = on_click.clone();
+                    move |_, window, cx| on_click(window, cx)
+                })
+                // Miniature DSMaster shell mockup rendered in this palette's live tokens
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(68.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        // Mini sidebar
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .rounded(px(5.0))
+                                .bg(color(card_theme.gray_25))
+                                .border_1()
+                                .border_color(color(card_theme.border_divider))
+                                .p(px(4.5))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(7.0))
+                                        .rounded(px(2.5))
+                                        .bg(color(card_theme.gray_200))
+                                        .flex()
+                                        .items_center()
+                                        .pl(px(1.5))
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(4.5))
+                                                .rounded_full()
+                                                .bg(color(card_theme.accent_default)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .h(px(3.5))
+                                        .rounded_full()
+                                        .bg(color(card_theme.gray_500)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(11.0))
+                                        .h(px(3.5))
+                                        .rounded_full()
+                                        .bg(color(card_theme.gray_400)),
+                                ),
+                        )
+                        // Mini content area
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .py(px(1.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .w(px(46.0))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(color(card_theme.text_heading)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(74.0))
+                                                .max_w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(color(card_theme.text_muted)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .rounded(px(6.0))
+                                        .bg(color(card_theme.bg_panel))
+                                        .border_1()
+                                        .border_color(color(card_theme.border_divider))
+                                        .px(px(7.0))
+                                        .py(px(6.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .h(px(8.0))
+                                                .rounded(px(3.0))
+                                                .bg(color(card_theme.accent_default))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(color(card_theme.gray_500)),
+                                        ),
+                                ),
+                        ),
+                )
+                // Palette name & variant caption
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(card_theme.text_heading))
+                                .whitespace_nowrap()
+                                .child(palette.label()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(color(card_theme.text_muted))
+                                        .whitespace_nowrap()
+                                        .child(palette.variant_label(card_theme.is_dark)),
+                                )
+                                .when(dot_size > 0.2, |d| {
+                                    d.child(
+                                        div()
+                                            .size(px(dot_size))
+                                            .rounded_full()
+                                            .bg(color_alpha(card_theme.accent_default, ring_alpha)),
+                                    )
+                                }),
+                        ),
+                )
+        };
+
+        if anim_gen > 0 && !reduced {
+            let anim_id = ElementId::NamedChild(
+                Box::new(self.id),
+                format!("pal-ring-{anim_gen}").into(),
+            );
+            // Drive ring & dot smoothly from 0..1 on select and 1..0 on deselect.
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .with_animation(
+                    anim_id,
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                    move |wrapper, t| {
+                        let p = if selected { t } else { 1.0 - t };
+                        wrapper.child(build_card(p))
+                    },
+                )
+                .into_any_element()
+        } else {
+            build_card(if selected { 1.0 } else { 0.0 }).into_any_element()
+        }
+    }
+}
 
 impl DsMasterView {
     /// Page: Settings (General/Appearance, Drivers, Integrations, Updates & data)
@@ -61,26 +324,172 @@ impl DsMasterView {
             .iter()
             .position(|&m| m == self.config.theme_mode)
             .unwrap_or(0);
+        let cur_palette = self.config.theme_palette;
+        let cur_accent = self.config.theme_accent;
+        let live_lightbar_rgb = self.active_lightbar_accent_rgb();
         let cur_appearance = self.config.controller_appearance;
         let cur_appear_idx = ControllerAppearance::ALL
             .iter()
             .position(|&a| a == cur_appearance)
             .unwrap_or(0);
-        let active_palette_label = if theme.is_dark {
-            "Midnight Slate"
-        } else {
-            "Daylight"
+        let active_accent_tag = match cur_accent {
+            ThemeAccent::PaletteDefault => cur_palette.default_accent().label(),
+            ThemeAccent::MatchLightbar if theme.accent_from_lightbar => "Lightbar",
+            ThemeAccent::MatchLightbar => cur_palette.default_accent().label(),
+            other => other.label(),
+        };
+        let active_palette_label = format!(
+            "{} · {active_accent_tag}",
+            cur_palette.full_label(theme.is_dark)
+        );
+
+        let mut palette_cards_row = div().w_full().flex().flex_row().gap(px(10.0));
+        for (idx, palette) in ThemePalette::ALL.into_iter().enumerate() {
+            let selected = palette == cur_palette;
+            let card_theme =
+                Theme::preview(theme.is_dark, palette, cur_accent, live_lightbar_rgb);
+            let view = view_weak.clone();
+            palette_cards_row = palette_cards_row.child(PalettePreviewCard {
+                id: ("set-palette-card", idx).into(),
+                palette,
+                card_theme,
+                selected,
+                on_click: Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.set_theme_palette(palette, window, cx);
+                    });
+                }),
+            });
+        }
+
+        let palette_picker_block = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme.text_primary))
+                            .child("Color palette"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(theme.text_muted))
+                            .child("Each card previews DSMaster in that palette."),
+                    ),
+            )
+            .child(palette_cards_row);
+
+        let default_accent_dot_hex =
+            Theme::accent_swatch_hex(ThemeAccent::PaletteDefault, cur_palette, theme.is_dark);
+        let lightbar_dot_hex = live_lightbar_rgb
+            .map(rgb_to_u32)
+            .unwrap_or(default_accent_dot_hex);
+        let dot_chip = |hex: u32| {
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(color(hex))
+                .border_1()
+                .border_color(color_alpha(0xFFFFFF, if theme.is_dark { 0x38 } else { 0x20 }))
+        };
+
+        let mut accent_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                SpActionButton::new("set-accent-default")
+                    .label("Default")
+                    .icon(dot_chip(default_accent_dot_hex))
+                    .small()
+                    .selected(cur_accent == ThemeAccent::PaletteDefault)
+                    .tooltip(text_tooltip(format!(
+                        "Use {}'s signature accent ({})",
+                        cur_palette.label(),
+                        cur_palette.default_accent().label()
+                    )))
+                    .on_click({
+                        let view = view_weak.clone();
+                        move |window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.set_theme_accent(ThemeAccent::PaletteDefault, window, cx);
+                            });
+                        }
+                    }),
+            );
+
+        for (i, acc) in ThemeAccent::SWATCHES.into_iter().enumerate() {
+            let sw_hex = Theme::accent_swatch_hex(acc, cur_palette, theme.is_dark);
+            accent_controls = accent_controls.child(
+                div()
+                    .id(("set-accent-sw-tip", i))
+                    .tooltip(text_tooltip(acc.label()))
+                    .child(
+                        SpSwatch::new(("set-accent-sw", i), sw_hex)
+                            .size_px(22.0)
+                            .selected(cur_accent == acc)
+                            .on_click({
+                                let view = view_weak.clone();
+                                move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.set_theme_accent(acc, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+
+        accent_controls = accent_controls.child(
+            SpActionButton::new("set-accent-lightbar")
+                .label("Lightbar")
+                .icon(dot_chip(lightbar_dot_hex))
+                .small()
+                .selected(cur_accent == ThemeAccent::MatchLightbar)
+                .tooltip(text_tooltip(
+                    "Derive a contrast-safe accent from your active profile's lightbar color",
+                ))
+                .on_click({
+                    let view = view_weak.clone();
+                    move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.set_theme_accent(ThemeAccent::MatchLightbar, window, cx);
+                        });
+                    }
+                }),
+        );
+
+        let accent_desc = match cur_accent {
+            ThemeAccent::MatchLightbar if theme.accent_from_lightbar => {
+                "Matching your active profile's lightbar color (contrast-adjusted)"
+            }
+            ThemeAccent::MatchLightbar => {
+                "Using palette default — enable a static or reactive lightbar color in Lighting"
+            }
+            ThemeAccent::PaletteDefault => "Using the active palette's signature accent color",
+            _ => "Applied across switches, sliders, active tabs, and focus rings",
         };
 
         let appearance_card = SpSection::new("Appearance")
-            .subtitle("Color palette, OS theme following, and popup controller artwork")
+            .subtitle("Color palette, accent, OS theme following, and popup controller artwork")
             .action(SpStatusLight::new(
                 active_palette_label,
                 StatusTone::Informative,
             ))
             .child(
                 SpSettingRow::new(
-                    "Theme",
+                    "Appearance mode",
                     SpSegmentedControl::new(
                         "set-theme-mode",
                         ThemeMode::ALL.iter().map(|m| m.label()).collect(),
@@ -97,10 +506,12 @@ impl DsMasterView {
                         }
                     }),
                 )
-                .description(
-                    "Switch between Midnight Slate (Dark), Daylight (Light), or follow OS",
-                ),
+                .description("Switch between Dark, Light, or automatically follow your OS"),
             )
+            .child(SpDivider::horizontal())
+            .child(palette_picker_block)
+            .child(SpDivider::horizontal())
+            .child(SpSettingRow::new("Accent color", accent_controls).description(accent_desc))
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
@@ -493,11 +904,7 @@ impl DsMasterView {
                                         move |window, cx| {
                                             let _ = view.update(cx, |this, cx| {
                                                 this.config = load_config();
-                                                let next_theme = Theme::resolve(
-                                                    this.config.theme_mode,
-                                                    window.appearance(),
-                                                );
-                                                cx.set_global(next_theme);
+                                                this.sync_theme(window.appearance(), cx);
                                                 this.sync_picker_hsv();
                                                 if let Some(engine) = &this.engine {
                                                     engine.apply_config(&this.config);
@@ -527,11 +934,7 @@ impl DsMasterView {
                                 move |window, cx| {
                                     let _ = view.update(cx, |this, cx| {
                                         this.config = AppConfig::default();
-                                        let next_theme = Theme::resolve(
-                                            this.config.theme_mode,
-                                            window.appearance(),
-                                        );
-                                        cx.set_global(next_theme);
+                                        this.sync_theme(window.appearance(), cx);
                                         this.sync_picker_hsv();
                                         if let Some(engine) = &this.engine {
                                             engine.apply_config(&this.config);

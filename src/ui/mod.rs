@@ -45,7 +45,7 @@ use self::stage_transition::{
     page_content_frame, stage_frame, transition_ms,
 };
 use self::theme::{FONT_SANS, Theme, color, color_alpha, hsv_to_rgb, rgb_to_hsv};
-use self::toast::{ToastKind, ToastPayload, show_toast_popup};
+use self::toast::{ToastKind, ToastPalette, ToastPayload, show_toast_popup};
 use self::widgets::{SLIDER_SLOTS, text_tooltip};
 use self::window_chrome::WindowFrame;
 use crate::cloak::HidHideManager;
@@ -58,7 +58,10 @@ use crate::engine::profile::{
     ButtonAction, ControllerProfile, CustomTriggerConfig, MAX_MACRO_STEPS, MacroStep,
     RemappableButton, TriggerPreset, format_key_combo,
 };
-use crate::engine::profiles_store::{AppConfig, NamedProfile, ThemeMode, config_path, mac_key, save_config};
+use crate::engine::profiles_store::{
+    AppConfig, NamedProfile, ThemeAccent, ThemeMode, ThemePalette, config_path, mac_key,
+    save_config,
+};
 use crate::engine::session::is_low_battery_alert;
 use crate::engine::{Engine, SeqLock, TelemetrySnapshot};
 use crate::protocol::{BatteryStatus, DPad, DualSenseButtons, Transport};
@@ -798,6 +801,15 @@ fn set_controller_profile_on(
     }
 }
 
+fn active_lightbar_accent_rgb_for(config: &AppConfig, edit_mac: [u8; 6]) -> Option<[u8; 3]> {
+    let prof = config.settings_for(edit_mac);
+    if prof.override_lightbar && prof.lightbar_mode.uses_custom_color() {
+        Some(prof.lightbar_rgb)
+    } else {
+        None
+    }
+}
+
 fn check_notifications_for(
     config: &AppConfig,
     snapshots: &[TelemetrySnapshot],
@@ -805,7 +817,7 @@ fn check_notifications_for(
     known_sessions: &mut HashMap<u64, KnownSessionInfo>,
     low_battery_notified: &mut HashSet<u64>,
     tray: Option<&SystemTray>,
-    is_dark: bool,
+    palette: ToastPalette,
 ) {
     let mut current: HashMap<u64, TelemetrySnapshot> = HashMap::new();
     for &snap in snapshots {
@@ -865,7 +877,7 @@ fn check_notifications_for(
                         play_sound,
                         sound_volume_percent,
                         scale_percent,
-                        is_dark,
+                        palette,
                     });
                 } else if let Some(tray) = tray {
                     let model = if snap.is_edge {
@@ -908,7 +920,7 @@ fn check_notifications_for(
                     play_sound,
                     sound_volume_percent,
                     scale_percent,
-                    is_dark,
+                    palette,
                 });
             } else if let Some(tray) = tray {
                 let model = if info.is_edge {
@@ -960,7 +972,7 @@ fn check_notifications_for(
                         play_sound,
                         sound_volume_percent,
                         scale_percent,
-                        is_dark,
+                        palette,
                     });
                 } else if let Some(tray) = tray {
                     let model = if snap.is_edge {
@@ -1143,6 +1155,12 @@ impl BackgroundStash {
         }
         let edit_mac = self.edit_mac();
         let is_dark = self.config.theme_mode != ThemeMode::Light;
+        let bg_theme = Theme::preview(
+            is_dark,
+            self.config.theme_palette,
+            self.config.theme_accent,
+            active_lightbar_accent_rgb_for(&self.config, edit_mac),
+        );
         check_notifications_for(
             &self.config,
             &self.snapshots,
@@ -1150,7 +1168,7 @@ impl BackgroundStash {
             &mut self.known_sessions,
             &mut self.low_battery_notified,
             self.tray.as_ref(),
-            is_dark,
+            ToastPalette::from_theme(&bg_theme),
         );
         let cur_digest = tray_battery_digest(&self.snapshots);
         if eng_changed || cur_digest != self.last_tray_digest {
@@ -1451,6 +1469,9 @@ pub fn start_app(
 ) {
     cx.set_global(Theme::resolve(
         initial_config.theme_mode,
+        initial_config.theme_palette,
+        initial_config.theme_accent,
+        active_lightbar_accent_rgb_for(&initial_config, [0; 6]),
         cx.window_appearance(),
     ));
 
@@ -1671,11 +1692,7 @@ impl DsMasterView {
             cx.notify();
         });
         let window_appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
-            let next = Theme::resolve(view.config.theme_mode, window.appearance());
-            if Theme::of(cx) != next {
-                cx.set_global(next);
-                cx.refresh_windows();
-            }
+            view.sync_theme(window.appearance(), cx);
         });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -2188,18 +2205,23 @@ impl DsMasterView {
             play_sound,
             sound_volume_percent: self.config.popup_volume_percent.min(100),
             scale_percent: self.config.popup_scale_percent.clamp(50, 200),
-            is_dark: self.config.theme_mode != ThemeMode::Light,
+            palette: ToastPalette::from_theme(&Theme::preview(
+                self.config.theme_mode != ThemeMode::Light,
+                self.config.theme_palette,
+                self.config.theme_accent,
+                self.active_lightbar_accent_rgb(),
+            )),
         }
     }
 
     fn show_connection_popup(&mut self, mut payload: ToastPayload, cx: &mut Context<Self>) {
-        payload.is_dark = Theme::of(cx).is_dark;
+        payload.palette = ToastPalette::from_theme(&Theme::of(cx));
         show_toast_popup(payload);
     }
 
     fn check_notifications(&mut self, cx: &mut Context<Self>) {
         let edit_mac = self.edit_mac();
-        let is_dark = Theme::of(cx).is_dark;
+        let palette = ToastPalette::from_theme(&Theme::of(cx));
         check_notifications_for(
             &self.config,
             &self.snapshots,
@@ -2207,7 +2229,7 @@ impl DsMasterView {
             &mut self.known_sessions,
             &mut self.low_battery_notified,
             self.tray.as_ref(),
-            is_dark,
+            palette,
         );
     }
 
@@ -2236,6 +2258,9 @@ impl DsMasterView {
 
     fn commit_config(&mut self, cx: &mut Context<Self>) {
         self.clear_status_notice();
+        if self.config.theme_accent == ThemeAccent::MatchLightbar {
+            self.sync_theme_preserving_polarity(cx);
+        }
         if let Some(engine) = &self.engine {
             engine.apply_config(&self.config);
         }
@@ -2797,15 +2822,73 @@ impl DsMasterView {
         None
     }
 
+    pub(crate) fn active_lightbar_accent_rgb(&self) -> Option<[u8; 3]> {
+        active_lightbar_accent_rgb_for(&self.config, self.edit_mac())
+    }
+
+    pub(crate) fn sync_theme(
+        &self,
+        appearance: gpui::WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        let next = Theme::resolve(
+            self.config.theme_mode,
+            self.config.theme_palette,
+            self.config.theme_accent,
+            self.active_lightbar_accent_rgb(),
+            appearance,
+        );
+        if Theme::of(cx) != next {
+            cx.set_global(next);
+            cx.refresh_windows();
+        }
+    }
+
+    fn sync_theme_preserving_polarity(&self, cx: &mut Context<Self>) {
+        let cur = Theme::of(cx);
+        let appearance = if cur.is_dark {
+            gpui::WindowAppearance::Dark
+        } else {
+            gpui::WindowAppearance::Light
+        };
+        self.sync_theme(appearance, cx);
+    }
+
     fn set_theme_mode(&mut self, mode: ThemeMode, window: &Window, cx: &mut Context<Self>) {
         if self.config.theme_mode == mode {
             return;
         }
         self.config.theme_mode = mode;
-        let next = Theme::resolve(mode, window.appearance());
-        cx.set_global(next);
+        self.sync_theme(window.appearance(), cx);
         self.commit_config(cx);
-        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_theme_palette(
+        &mut self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.theme_palette == palette {
+            return;
+        }
+        self.config.theme_palette = palette;
+        self.sync_theme(window.appearance(), cx);
+        self.commit_config(cx);
+    }
+
+    pub(crate) fn set_theme_accent(
+        &mut self,
+        accent: ThemeAccent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.theme_accent == accent {
+            return;
+        }
+        self.config.theme_accent = accent;
+        self.sync_theme(window.appearance(), cx);
+        self.commit_config(cx);
     }
 
     fn sync_picker_hsv(&mut self) {
@@ -2853,6 +2936,9 @@ impl DsMasterView {
         self.picker_hsv = (h, sat, val);
         let st = self.config.settings_mut_for(self.edit_mac());
         st.set_custom_lightbar_rgb(hsv_to_rgb(h, sat, val));
+        if self.config.theme_accent == ThemeAccent::MatchLightbar {
+            self.sync_theme_preserving_polarity(cx);
+        }
         if let Some(engine) = &self.engine {
             engine.apply_config(&self.config);
         }
@@ -3004,6 +3090,16 @@ impl DsMasterView {
             }
         }
 
+        if matches!(
+            slider,
+            ActiveSlider::HueBar
+                | ActiveSlider::RedChannel
+                | ActiveSlider::GreenChannel
+                | ActiveSlider::BlueChannel
+        ) && self.config.theme_accent == ThemeAccent::MatchLightbar
+        {
+            self.sync_theme_preserving_polarity(cx);
+        }
         if let Some(engine) = &self.engine {
             engine.apply_config(&self.config);
         }
