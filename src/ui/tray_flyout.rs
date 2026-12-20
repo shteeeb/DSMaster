@@ -12,18 +12,16 @@ use crossbeam_channel::Sender;
 use gpui::{
     Animation, AnimationExt, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Render,
     SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, deferred, div, ease_out_quint, point,
-    prelude::*, px, size,
+    WindowDecorations, WindowKind, WindowOptions, div, ease_out_quint, point, prelude::*, px, size,
 };
 
-use super::icons::{check_icon, chevron_down_icon, power_icon};
+use super::icons::power_icon;
 use super::native_window;
-use super::theme::{
-    ACCENT, BORDER, BORDER_STRONG, DANGER, DANGER_BORDER, DANGER_SURFACE_HOVER, FONT_SANS, RAIL_BG,
-    SUCCESS, SURFACE, SURFACE_HOVER, TEXT, TEXT_MUTED, TEXT_SECONDARY, WARN, WELL_BG, color,
-    overlay_shadow,
+use super::spectrum::{
+    MotionPrefs, SpDivider, SpPicker, SpSegmentedControl, SpStatusLight, StatusTone,
 };
-use super::widgets::{segmented_button, text_tooltip};
+use super::theme::{FONT_MONO, FONT_SANS, Theme, color};
+use super::widgets::text_tooltip;
 use crate::emu::EmulationMode;
 use crate::engine::TelemetrySnapshot;
 use crate::protocol::{BatteryStatus, Transport};
@@ -214,7 +212,8 @@ pub fn toggle(
         if let Ok(handle) = cx.open_window(options, move |window, cx| {
             if !on_wayland {
                 let raw = crate::native_window_id(window, cx);
-                native_window::place_flyout(raw, anchor, W, h, BORDER_STRONG);
+                let border_hex = Theme::of(cx).border_field;
+                native_window::place_flyout(raw, anchor, W, h, border_hex);
             }
             cx.new(|cx| TrayFlyout::new(closed_at, window, cx))
         }) {
@@ -227,9 +226,6 @@ pub fn toggle(
 
 pub struct TrayFlyout {
     focus: FocusHandle,
-    /// The open profile menu, by controller slot.
-    profiles_open: Option<usize>,
-    profiles_closed: Option<(usize, Instant)>,
     _deactivate: Subscription,
     _main_changed: Subscription,
     _poll_task: Task<()>,
@@ -274,24 +270,14 @@ impl TrayFlyout {
         });
         Self {
             focus,
-            profiles_open: None,
-            profiles_closed: None,
             _deactivate,
             _main_changed,
             _poll_task,
         }
     }
 
-    fn close_profiles(&mut self, cx: &mut Context<Self>) {
-        if let Some(slot) = self.profiles_open.take() {
-            self.profiles_closed = Some((slot, Instant::now()));
-            cx.notify();
-        }
-    }
-
-    /// A profile select for the controller in `slot` (`mac` zero with none connected). Its
-    /// menu lists the profiles, then "Use active profile" when the controller is pinned.
-    /// `drop_down` opens it below the select.
+    /// A Spectrum `SpPicker` profile select for the controller in `slot` (`mac` zero with none
+    /// connected). Opens upward when `drop_down` is false.
     #[allow(clippy::too_many_arguments)]
     fn profile_select(
         &self,
@@ -302,123 +288,38 @@ impl TrayFlyout {
         profiles: &[String],
         drop_down: bool,
         tx: &Sender<TrayAction>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let open = self.profiles_open == Some(slot);
-        let mut ctl = div().relative().child(
-            div()
-                .id(("fly-profile", slot))
-                .h(px(28.0))
-                .max_w(px(150.0))
-                .pl(px(10.0))
-                .pr_2()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .rounded(px(6.0))
-                .bg(color(WELL_BG))
-                .border_1()
-                .border_color(color(if open { BORDER_STRONG } else { BORDER }))
-                .text_size(px(13.0))
-                .cursor_pointer()
-                .hover(|s| s.border_color(color(BORDER_STRONG)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // The outside-click that just closed this menu is this same click.
-                    let just_closed = this.profiles_closed.is_some_and(|(s, t)| {
-                        s == slot && t.elapsed() < Duration::from_millis(200)
-                    });
-                    if this.profiles_open != Some(slot) && !just_closed {
-                        this.profiles_open = Some(slot);
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(SharedString::from(current.to_owned())),
-                )
-                .child(chevron_down_icon(14.0, TEXT_MUTED)),
-        );
-        if !open {
-            return ctl;
-        }
-        let set = |id: (&'static str, usize), name: Option<String>, cx: &mut Context<Self>| {
-            let tx = tx.clone();
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .h(px(30.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .rounded(px(6.0))
-                .text_size(px(13.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = tx.try_send(TrayAction::SetControllerProfile {
+    ) -> SpPicker {
+        let selected_idx = profiles.iter().position(|name| name == current).unwrap_or(0);
+        let names_for_pick = profiles.to_vec();
+        let tx_pick = tx.clone();
+
+        let mut picker = SpPicker::new(SharedString::from(format!("fly-profile-{slot}")), profiles.to_vec())
+            .small()
+            .selected(selected_idx)
+            .min_w(px(124.0))
+            .max_w(px(156.0))
+            .menu_min_w(px(184.0))
+            .menu_max_h(px(PROFILE_MENU_MAX_H))
+            .open_upward(!drop_down)
+            .on_select(move |idx, _, _| {
+                if let Some(name) = names_for_pick.get(idx).cloned() {
+                    let _ = tx_pick.try_send(TrayAction::SetControllerProfile {
                         mac,
-                        profile: name.clone(),
+                        profile: Some(name),
                     });
-                    this.close_profiles(cx);
-                }))
-        };
-        let mut list = div()
-            .id(("fly-profile-list", slot))
-            .flex()
-            .flex_col()
-            .max_h(px(PROFILE_MENU_MAX_H))
-            .overflow_y_scroll();
-        for (i, name) in profiles.iter().enumerate() {
-            let selected = name == current;
-            list = list.child(
-                set(("fly-profile-item", i), Some(name.clone()), cx)
-                    .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
-                    .child(div().whitespace_nowrap().child(name.clone()))
-                    .when(selected, |d| d.child(check_icon(14.0, ACCENT))),
-            );
-        }
-        let mut menu = div()
-            .occlude()
-            .absolute()
-            .right_0()
-            .min_w(px(180.0))
-            .p_1()
-            .rounded(px(8.0))
-            .bg(color(RAIL_BG))
-            .border_1()
-            .border_color(color(BORDER_STRONG))
-            .shadow(overlay_shadow())
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_profiles(cx)))
-            .child(list);
+                }
+            });
+
         if pinned {
-            menu = menu.child(div().h(px(1.0)).my_1().bg(color(BORDER))).child(
-                set(("fly-profile-follow", slot), None, cx)
-                    .text_color(color(TEXT_SECONDARY))
-                    .child("Use active profile"),
-            );
+            let tx_unpin = tx.clone();
+            picker = picker.footer_action("Use active profile", move |_, _| {
+                let _ = tx_unpin.try_send(TrayAction::SetControllerProfile {
+                    mac,
+                    profile: None,
+                });
+            });
         }
-        // Eases into place next to the select while fading in.
-        let menu = if drop_down {
-            menu.with_animation(
-                ("fly-profile-menu-down", slot),
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).top(px(32.0 - 6.0 * (1.0 - t))),
-            )
-        } else {
-            menu.with_animation(
-                ("fly-profile-menu-up", slot),
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).bottom(px(32.0 - 6.0 * (1.0 - t))),
-            )
-        };
-        ctl = ctl.child(deferred(menu));
-        ctl
+        picker
     }
 }
 
@@ -428,13 +329,13 @@ fn disconnect_bluetooth(tx: &Sender<TrayAction>, mac: [u8; 6]) {
 }
 
 /// Battery glyph: a small outlined cell filled to `pct` in the tray icon's colours.
-fn battery_glyph(pct: u8, charging: bool) -> Div {
+fn battery_glyph(pct: u8, charging: bool, theme: &Theme) -> Div {
     let fill = if charging || pct > 40 {
-        SUCCESS
+        theme.positive
     } else if pct > 20 {
-        WARN
+        theme.notice
     } else {
-        DANGER
+        theme.negative
     };
     div()
         .flex()
@@ -446,7 +347,7 @@ fn battery_glyph(pct: u8, charging: bool) -> Div {
                 .p(px(1.5))
                 .rounded(px(3.0))
                 .border_1()
-                .border_color(color(TEXT_SECONDARY))
+                .border_color(color(theme.text_secondary))
                 .child(
                     div()
                         .h_full()
@@ -460,16 +361,12 @@ fn battery_glyph(pct: u8, charging: bool) -> Div {
                 .w(px(2.0))
                 .h(px(4.0))
                 .rounded_r(px(1.0))
-                .bg(color(TEXT_SECONDARY)),
+                .bg(color(theme.text_secondary)),
         )
 }
 
-fn hairline() -> Div {
-    div().h(px(1.0)).mx_4().bg(color(BORDER))
-}
-
 /// A settings row: label on the left, control on the right.
-fn row(label: &'static str, control: impl IntoElement) -> Div {
+fn row(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
     div()
         .h(px(ROW_H))
         .flex()
@@ -479,7 +376,7 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(
             div()
                 .text_size(px(13.0))
-                .text_color(color(TEXT_SECONDARY))
+                .text_color(color(theme.text_secondary))
                 .child(label),
         )
         .child(control)
@@ -487,11 +384,16 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
 
 /// A plain menu item, like the native context menu this replaces.
 /// `danger` items (Quit) are red, with a faint red hover.
-fn menu_item(id: &'static str, label: &'static str, danger: bool) -> gpui::Stateful<Div> {
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    theme: &Theme,
+) -> gpui::Stateful<Div> {
     let (fg, hover_bg) = if danger {
-        (DANGER, DANGER_SURFACE_HOVER)
+        (theme.negative, theme.danger_surface_hover)
     } else {
-        (TEXT, SURFACE_HOVER)
+        (theme.text_primary, theme.bg_control_hover)
     };
     div()
         .id(id)
@@ -507,11 +409,11 @@ fn menu_item(id: &'static str, label: &'static str, danger: bool) -> gpui::State
         .child(label)
 }
 
-fn section_label(text: &'static str) -> Div {
+fn section_label(text: &'static str, theme: &Theme) -> Div {
     div()
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(color(TEXT_MUTED))
+        .text_color(color(theme.text_muted))
         .child(text)
 }
 
@@ -523,22 +425,19 @@ fn controller_row(
     i: usize,
     control: Option<Div>,
     tx: &Sender<TrayAction>,
+    theme: &Theme,
 ) -> Div {
     let Some(snap) = snap else {
         return div()
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap_1()
+            .child(SpStatusLight::new("No controller", StatusTone::Neutral))
             .child(
                 div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("No controller"),
-            )
-            .child(
-                div()
+                    .pl(px(16.0))
                     .text_size(px(12.0))
-                    .text_color(color(TEXT_SECONDARY))
+                    .text_color(color(theme.text_secondary))
                     .child("Connect over USB or Bluetooth"),
             );
     };
@@ -548,36 +447,44 @@ fn controller_row(
     };
     let charging = snap.battery_status == BatteryStatus::Charging;
     let pct = snap.battery_percent.min(100);
+    let tone = if charging || pct > 20 {
+        StatusTone::Positive
+    } else if pct > 10 {
+        StatusTone::Notice
+    } else {
+        StatusTone::Negative
+    };
+    let title = if snap.is_edge {
+        "DualSense Edge"
+    } else {
+        "DualSense"
+    };
     let mut row = div().flex().items_start().justify_between().child(
         div()
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap_1()
+            .child(SpStatusLight::new(title, tone))
             .child(
                 div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    }),
-            )
-            .child(
-                div()
+                    .pl(px(16.0))
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_size(px(12.0))
-                    .text_color(color(TEXT_SECONDARY))
+                    .text_color(color(theme.text_secondary))
                     .child(link)
-                    .child(div().text_color(color(TEXT_MUTED)).child("·"))
-                    .child(battery_glyph(pct, charging))
-                    .child(if charging {
-                        format!("{pct}%, charging")
-                    } else {
-                        format!("{pct}%")
-                    }),
+                    .child(div().text_color(color(theme.text_muted)).child("·"))
+                    .child(battery_glyph(pct, charging, theme))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .child(if charging {
+                                format!("{pct}%, charging")
+                            } else {
+                                format!("{pct}%")
+                            }),
+                    ),
             ),
     );
     if let Some(control) = control {
@@ -589,6 +496,7 @@ fn controller_row(
     if snap.transport == Transport::Bluetooth {
         let mac = snap.mac_address;
         let tx = tx.clone();
+        let hover_bg = theme.danger_surface_hover;
         row = row.child(
             div()
                 .id(("fly-disconnect", i))
@@ -598,9 +506,9 @@ fn controller_row(
                 .items_center()
                 .rounded(px(6.0))
                 .text_size(px(12.5))
-                .text_color(color(DANGER))
+                .text_color(color(theme.negative))
                 .cursor_pointer()
-                .hover(|s| s.bg(color(DANGER_SURFACE_HOVER)))
+                .hover(move |s| s.bg(color(hover_bg)))
                 .on_click(move |_, _, _| disconnect_bluetooth(&tx, mac))
                 .child("Disconnect"),
         );
@@ -610,28 +518,25 @@ fn controller_row(
 
 impl Render for TrayFlyout {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let root = div()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.profiles_open.is_some() {
-                        this.close_profiles(cx);
-                    } else {
-                        if cx.has_global::<super::AppTrayHost>() {
-                            cx.global_mut::<super::AppTrayHost>().flyout_window = None;
-                        }
-                        window.remove_window();
+                    if cx.has_global::<super::AppTrayHost>() {
+                        cx.global_mut::<super::AppTrayHost>().flyout_window = None;
                     }
+                    window.remove_window();
                 }
             }))
             .size_full()
             .font_family(FONT_SANS)
-            .bg(color(SURFACE))
-            .text_color(color(TEXT))
+            .bg(color(theme.bg_panel))
+            .text_color(color(theme.text_primary))
             .when(cfg!(target_os = "linux"), |d| {
                 d.rounded(px(10.0))
                     .border_1()
-                    .border_color(color(BORDER_STRONG))
+                    .border_color(color(theme.border_field))
             });
         let Some(snap) = super::flyout_snapshot(cx) else {
             return root;
@@ -640,16 +545,16 @@ impl Render for TrayFlyout {
         let profiles = &snap.profiles;
         let tx = snap.tx.clone();
         let multi = controllers.len() > 1;
-        let select_for = |slot: usize, mac: [u8; 6], drop_down, cx: &mut Context<Self>| {
+        let select_for = |slot: usize, mac: [u8; 6], drop_down| {
             let (current, pinned) = snap.profile_for(mac);
-            self.profile_select(slot, mac, current, pinned, profiles, drop_down, &tx, cx)
+            self.profile_select(slot, mac, current, pinned, profiles, drop_down, &tx)
         };
 
         // ── Who: one row per connected controller (name, link, battery, Bluetooth disconnect;
         // with several, each has its own profile select).
         let mut header = div().px_4().pt_4().flex().flex_col().gap_3();
         if controllers.is_empty() {
-            header = header.child(controller_row(None, 0, None, &tx));
+            header = header.child(controller_row(None, 0, None, &tx, &theme));
         }
         for (i, c) in controllers.iter().enumerate() {
             let select = multi.then(|| {
@@ -668,50 +573,46 @@ impl Render for TrayFlyout {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(6.0))
-                                .bg(color(WELL_BG))
+                                .bg(color(theme.bg_control))
                                 .border_1()
-                                .border_color(color(BORDER))
+                                .border_color(color(theme.border_divider))
                                 .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(color(DANGER_SURFACE_HOVER))
-                                        .border_color(color(DANGER_BORDER))
+                                .hover(move |s| {
+                                    s.bg(color(theme.danger_surface_hover))
+                                        .border_color(color(theme.danger_border))
                                 })
                                 .tooltip(text_tooltip("Disconnect"))
                                 .on_click(move |_, _, _| disconnect_bluetooth(&disc_tx, mac))
-                                .child(power_icon(14.0, DANGER)),
+                                .child(power_icon(14.0, theme.negative)),
                         )
                     })
-                    .child(select_for(i, mac, true, cx))
+                    .child(select_for(i, mac, true))
             });
-            header = header.child(controller_row(Some(c), i, select, &tx));
+            header = header.child(controller_row(Some(c), i, select, &tx, &theme));
         }
 
-        // ── Output: segmented control in a recessed well.
-        let mut modes = div()
-            .flex()
-            .gap_1()
-            .p(px(3.0))
-            .rounded(px(9.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(BORDER));
-        for (mode, label) in MODES {
-            let mode_tx = tx.clone();
-            modes = modes.child(
-                segmented_button(format!("fly-mode-{label}"), label, snap.emulation == mode)
-                    .flex_1()
-                    .px_1()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let _ = mode_tx.try_send(TrayAction::SetEmulation(mode));
-                        cx.notify();
-                    })),
-            );
-        }
+        // ── Output: Spectrum segmented control.
+        let selected_mode_idx = MODES
+            .iter()
+            .position(|(m, _)| *m == snap.emulation)
+            .unwrap_or(0);
+        let mode_tx = tx.clone();
+        let modes = SpSegmentedControl::new(
+            "fly-output-modes",
+            MODES.iter().map(|(_, lbl)| *lbl).collect(),
+        )
+        .selected(selected_mode_idx)
+        .w_full()
+        .on_select(move |idx, _, _| {
+            if let Some((mode, _)) = MODES.get(idx) {
+                let _ = mode_tx.try_send(TrayAction::SetEmulation(*mode));
+            }
+        });
 
-        // ── Profile: a select; the menu opens upward over the output control.
+        // ── Profile: Spectrum picker opening upward over the output control.
         let shared_profile = (!multi).then(|| {
             let mac = controllers.first().map_or([0; 6], |s| s.mac_address);
-            row("Profile", select_for(0, mac, false, cx))
+            row("Profile", select_for(0, mac, false), &theme)
         });
 
         let open_tx = tx.clone();
@@ -729,34 +630,42 @@ impl Render for TrayFlyout {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(section_label("OUTPUT"))
+                    .child(section_label("OUTPUT", &theme))
                     .child(modes)
                     .children(shared_profile),
             )
-            .child(hairline())
+            .child(div().px_4().child(SpDivider::horizontal()))
             .child(
                 div()
                     .p_1p5()
-                    .child(menu_item("fly-open", "Open DSMaster", false).on_click(
-                        move |_, window, cx| {
-                            let _ = open_tx.try_send(TrayAction::ShowWindow);
-                            if cx.has_global::<super::AppTrayHost>() {
-                                cx.global_mut::<super::AppTrayHost>().flyout_window = None;
-                            }
-                            window.remove_window();
-                        },
-                    ))
-                    .child(menu_item("fly-quit", "Quit DSMaster", true).on_click(
-                        move |_, _, _| {
-                            let _ = tx.try_send(TrayAction::Quit);
-                        },
-                    )),
+                    .child(
+                        menu_item("fly-open", "Open DSMaster", false, &theme).on_click(
+                            move |_, window, cx| {
+                                let _ = open_tx.try_send(TrayAction::ShowWindow);
+                                if cx.has_global::<super::AppTrayHost>() {
+                                    cx.global_mut::<super::AppTrayHost>().flyout_window = None;
+                                }
+                                window.remove_window();
+                            },
+                        ),
+                    )
+                    .child(
+                        menu_item("fly-quit", "Quit DSMaster", true, &theme).on_click(
+                            move |_, _, _| {
+                                let _ = tx.try_send(TrayAction::Quit);
+                            },
+                        ),
+                    ),
             );
-        root.child(content.with_animation(
-            "fly-in",
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            |el, t| el.opacity(t).relative().top(px(8.0 * (1.0 - t))),
-        ))
+        if MotionPrefs::reduced(cx) {
+            root.child(content)
+        } else {
+            root.child(content.with_animation(
+                "fly-in",
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).relative().top(px(8.0 * (1.0 - t))),
+            ))
+        }
     }
 }
 

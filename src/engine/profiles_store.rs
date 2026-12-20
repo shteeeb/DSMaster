@@ -8,6 +8,27 @@ use super::dsu::DEFAULT_DSU_PORT;
 use super::dsx_udp::DEFAULT_DSX_UDP_PORT;
 use super::profile::ControllerProfile;
 
+/// UI color theme preference persisted in `AppConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "System",
+        }
+    }
+}
+
 /// Selects which DualSense SVG artwork to display in custom notification popups.
 /// `AutoWhite` and `AutoBlack` automatically match DualSense vs DualSense Edge from USB/BT PID;
 /// manual variants let the user override both model and shell color.
@@ -135,6 +156,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub controller_appearance: ControllerAppearance,
     #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
     pub bt_idle_disconnect_mins: u16,
     #[serde(default)]
     pub dsu_enabled: bool,
@@ -178,6 +203,8 @@ impl Default for AppConfig {
             popup_volume_percent: 50,
             popup_scale_percent: 100,
             controller_appearance: ControllerAppearance::AutoWhite,
+            theme_mode: ThemeMode::Dark,
+            reduce_motion: false,
             bt_idle_disconnect_mins: 0,
             dsu_enabled: false,
             dsu_port: default_dsu_port(),
@@ -469,6 +496,8 @@ auto_switch_profiles = true
         assert!(parsed.work_in_background);
         assert!(!parsed.start_minimized);
         assert!(parsed.auto_check_updates);
+        assert_eq!(parsed.theme_mode, ThemeMode::Dark);
+        assert!(!parsed.reduce_motion);
     }
 
     #[test]

@@ -27,12 +27,12 @@ use gpui::{
 
 use self::raster::{Pose, Renderer, face_on_orientation};
 use super::controller_view::{ControllerPreviewState, resolve_lightbar_preview};
+use super::spectrum::SpActionButton;
 use super::stage_transition::{
     FLAT_BODY_CY, ORBIT_BODY_CY, ORBIT_H, ORBIT_MATCH_RATIO, ORBIT_PANEL_GAP as PANEL_GAP,
     ORBIT_PANEL_W as PANEL_W, OrbitLayer, slerp,
 };
-use super::theme::{BORDER, TEXT, TEXT_MUTED, TEXT_SECONDARY, WELL_BG, color};
-use super::widgets::subtle_button;
+use super::theme::{FONT_MONO, Theme, color, metrics};
 use crate::engine::TelemetrySnapshot;
 use crate::engine::imu::{Quat, request_recenter};
 
@@ -43,7 +43,7 @@ const VIEW_MIN_W: f32 = 240.0;
 /// How far the panel slides in from while revealing.
 const PANEL_SLIDE_PX: f32 = 24.0;
 /// Opacity of the model while no controller is connected (placeholder).
-const PLACEHOLDER_OPACITY: f32 = 0.55;
+const PLACEHOLDER_OPACITY: f32 = 0.82;
 /// Re-render at most this often (the page itself animates at the display refresh rate).
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(14);
 /// Poses closer than this (quaternion dot) count as unchanged: ~0.1° of rotation.
@@ -299,7 +299,7 @@ pub fn release() {
     });
 }
 
-fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
+fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool, glow_rgb: [f32; 3]) -> Pose {
     let lightbar = match snap.active_lightbar_rgb.unwrap_or(DEFAULT_LIGHTBAR) {
         [0, 0, 0] => None,
         [r, g, bl] => Some([r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0]),
@@ -321,6 +321,7 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
         buttons: snap.buttons,
         dpad: snap.dpad,
         lightbar,
+        glow_rgb,
         ..Pose::default()
     }
 }
@@ -331,6 +332,7 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
 pub fn paint_flat_model(
     drawing: Bounds<Pixels>,
     state: &ControllerPreviewState,
+    theme: Theme,
     window: &mut Window,
 ) {
     let flat_h = f32::from(drawing.size.height);
@@ -340,27 +342,30 @@ pub fn paint_flat_model(
     let cx = f32::from(drawing.origin.x) + f32::from(drawing.size.width) * 0.5;
     let top = f32::from(drawing.origin.y) + FLAT_BODY_CY * flat_h - ORBIT_BODY_CY * vh;
     let view = Bounds::new(point(px(cx - vw * 0.5), px(top)), size(px(vw), px(vh)));
+    let glow_rgb = theme.accent_rgb_f32();
     let live = if state.connected {
         Pose {
             lightbar: resolve_lightbar_preview(state).map(|(c, _)| c.map(|v| v as f32 / 255.0)),
-            ..pose_from(&state.snap, state.show_raw_sticks)
+            ..pose_from(&state.snap, state.show_raw_sticks, glow_rgb)
         }
     } else {
         Pose {
             lightbar: None,
+            glow_rgb,
             ..Pose::default()
         }
     };
     let pose = Pose {
         orientation: face_on_orientation(),
         zone: state.highlight,
+        is_dark: theme.is_dark,
         ..live
     };
     paint_model(FLAT_SLOT, view, pose, 1.0, 0.0, window);
 }
 
-/// Attitude readout tile, styled like the other recessed stat tiles (label over value).
-fn readout_tile(label: &'static str, value: SharedString) -> Div {
+/// Attitude readout cell inside the flattened Live orientation panel.
+fn readout_cell(label: &'static str, value: SharedString, theme: &Theme) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -369,22 +374,19 @@ fn readout_tile(label: &'static str, value: SharedString) -> Div {
         .gap_0p5()
         .px_3()
         .py_2()
-        .rounded(px(8.0))
-        .bg(color(WELL_BG))
-        .border_1()
-        .border_color(color(BORDER))
         .child(
             div()
                 .text_xs()
-                .text_color(color(TEXT_MUTED))
+                .text_color(color(theme.text_muted))
                 .whitespace_nowrap()
                 .child(label),
         )
         .child(
             div()
                 .text_sm()
+                .font_family(FONT_MONO)
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(color(TEXT))
+                .text_color(color(theme.text_primary))
                 .whitespace_nowrap()
                 .child(value),
         )
@@ -396,14 +398,13 @@ fn display_deg(rad: f32) -> f32 {
     if d.abs() < 0.5 { 0.0 } else { d }
 }
 
-fn readout_panel(snap: &TelemetrySnapshot, connected: bool) -> Div {
+fn readout_panel(snap: &TelemetrySnapshot, connected: bool, theme: &Theme) -> Div {
     let session_id = snap.session_id;
-    let mut recenter = subtle_button("gyro3d-recenter", "Recenter");
-    if connected {
-        recenter = recenter.on_click(move |_, _, _| request_recenter(session_id));
-    } else {
-        recenter = recenter.opacity(0.45).cursor_default();
-    }
+    let recenter = SpActionButton::new("gyro3d-recenter")
+        .label("Recenter")
+        .small()
+        .disabled(!connected)
+        .on_click(move |_, _| request_recenter(session_id));
 
     let (yaw, pitch, roll) = if connected {
         Quat::from_array(snap.orientation).normalized().to_ypr()
@@ -415,6 +416,13 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool) -> Div {
     let a = snap.accel_g;
     let gravity = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     let fmt = |s: String| SharedString::from(if connected { s } else { "—".to_owned() });
+
+    let v_div = || {
+        div()
+            .w(px(1.0))
+            .flex_shrink_0()
+            .bg(color(theme.border_divider))
+    };
 
     div()
         .w(px(PANEL_W))
@@ -433,7 +441,7 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool) -> Div {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT))
+                        .text_color(color(theme.text_primary))
                         .whitespace_nowrap()
                         .child("Live orientation"),
                 )
@@ -441,23 +449,58 @@ fn readout_panel(snap: &TelemetrySnapshot, connected: bool) -> Div {
         )
         .child(
             div()
+                .w_full()
+                .rounded(metrics::RADIUS_MD)
+                .bg(color(theme.bg_panel))
+                .border_1()
+                .border_color(color(theme.border_divider))
+                .overflow_hidden()
                 .flex()
-                .gap_2()
-                .child(readout_tile("Pitch", fmt(format!("{:+.0}°", display_deg(pitch)))))
-                .child(readout_tile("Yaw", fmt(format!("{:+.0}°", display_deg(yaw)))))
-                .child(readout_tile("Roll", fmt(format!("{:+.0}°", display_deg(roll))))),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(readout_tile("Rotation rate", fmt(format!("{rate:.0} °/s"))))
-                .child(readout_tile("Gravity", fmt(format!("{gravity:.2} g")))),
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .child(readout_cell(
+                            "Pitch",
+                            fmt(format!("{:+.0}°", display_deg(pitch))),
+                            theme,
+                        ))
+                        .child(v_div())
+                        .child(readout_cell(
+                            "Yaw",
+                            fmt(format!("{:+.0}°", display_deg(yaw))),
+                            theme,
+                        ))
+                        .child(v_div())
+                        .child(readout_cell(
+                            "Roll",
+                            fmt(format!("{:+.0}°", display_deg(roll))),
+                            theme,
+                        )),
+                )
+                .child(div().w_full().h(px(1.0)).bg(color(theme.border_divider)))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .child(readout_cell(
+                            "Rotation rate",
+                            fmt(format!("{rate:.0} °/s")),
+                            theme,
+                        ))
+                        .child(v_div())
+                        .child(readout_cell(
+                            "Gravity",
+                            fmt(format!("{gravity:.2} g")),
+                            theme,
+                        )),
+                ),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(color(TEXT_SECONDARY))
+                .text_color(color(theme.text_secondary))
                 .child("Recenter zeroes yaw and re-levels. Rest the controller briefly to re-learn gyro drift."),
         )
 }
@@ -469,13 +512,16 @@ pub fn orbit_stage(
     connected: bool,
     raw_sticks: bool,
     anim: OrbitLayer,
+    theme: Theme,
 ) -> Div {
     let connected = connected && snap.active && snap.session_id != 0;
     let face_on = face_on_orientation();
+    let glow_rgb = theme.accent_rgb_f32();
     let pose = if connected {
-        let live = pose_from(snap, raw_sticks);
+        let live = pose_from(snap, raw_sticks, glow_rgb);
         Pose {
             orientation: slerp(face_on, live.orientation, anim.pose_blend),
+            is_dark: theme.is_dark,
             ..live
         }
     } else {
@@ -483,10 +529,23 @@ pub fn orbit_stage(
         Pose {
             orientation: face_on,
             lightbar: None,
+            glow_rgb,
+            is_dark: theme.is_dark,
             ..Pose::default()
         }
     };
     let (scale, dy) = (anim.model_scale, anim.model_dy);
+
+    let shadow_color = if theme.is_dark {
+        gpui::rgba(0x00000038)
+    } else {
+        gpui::rgba(0x0f172a18)
+    };
+    let shadow_core = if theme.is_dark {
+        gpui::rgba(0x00000028)
+    } else {
+        gpui::rgba(0x0f172a12)
+    };
 
     let mut viewport = div()
         .relative()
@@ -494,6 +553,26 @@ pub fn orbit_stage(
         .min_w(px(VIEW_MIN_W))
         .max_w(px(ORBIT_H * VIEW_MAX_ASPECT))
         .h_full()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(30.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(210.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .bg(shadow_color)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(136.0)).h(px(9.0)).rounded_full().bg(shadow_core)),
+                ),
+        )
         .child(
             div()
                 .size_full()
@@ -520,7 +599,7 @@ pub fn orbit_stage(
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(color(TEXT_MUTED))
+                        .text_color(color(theme.text_muted))
                         .whitespace_nowrap()
                         .child("Connect a DualSense over USB or Bluetooth"),
                 ),
@@ -552,7 +631,7 @@ pub fn orbit_stage(
                         .relative()
                         .left(px(PANEL_GAP + PANEL_SLIDE_PX * (1.0 - reveal)))
                         .opacity(reveal)
-                        .child(readout_panel(snap, connected)),
+                        .child(readout_panel(snap, connected, &theme)),
                 ),
         );
     }

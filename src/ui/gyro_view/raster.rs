@@ -27,6 +27,10 @@ pub struct Pose {
     pub zone: HighlightZone,
     /// Lightbar emission colour (linear 0..1), `None` when the lightbar is off.
     pub lightbar: Option<[f32; 3]>,
+    /// Accent glow RGB in 0..=255 used for held inputs and highlighted zones.
+    pub glow_rgb: [f32; 3],
+    /// Whether the UI canvas behind the controller is dark (tunes rim & ambient contrast).
+    pub is_dark: bool,
 }
 
 impl Default for Pose {
@@ -41,6 +45,8 @@ impl Default for Pose {
             dpad: DPad::Center,
             zone: HighlightZone::None,
             lightbar: Some([0.23, 0.51, 0.96]),
+            glow_rgb: [56.0, 178.0, 166.0],
+            is_dark: true,
         }
     }
 }
@@ -52,8 +58,6 @@ const CAM_TARGET: [f32; 3] = [0.0, -8.0, 4.0];
 const STICK_TILT_DEG: f32 = 20.0;
 const TRIGGER_TRAVEL_DEG: f32 = 24.0;
 const BUTTON_TRAVEL_MM: f32 = 1.6;
-/// Accent (theme `ACCENT`) mixed into held controls (glow 1) and the edited zone.
-const GLOW_RGB_255: [f32; 3] = [0.345 * 255.0, 0.596 * 255.0, 0.98 * 255.0];
 const GLOW_MIX: f32 = 0.7;
 const ZONE_GLOW: f32 = 0.45;
 /// Triangle, Circle, Cross, Square (`PartKind::FaceButton` order).
@@ -66,15 +70,95 @@ const FACE_FLAGS: [DualSenseButtons; 4] = [
 
 /// Light directions (toward the light) in world space; the lights stay fixed to the camera
 /// so the controller turns under a studio rig.
-const KEY_DIR: [f32; 3] = [-0.45, 0.80, 0.40];
-const FILL_DIR: [f32; 3] = [0.75, 0.25, 0.35];
-const AMBIENT: f32 = 0.40;
-const KEY: f32 = 0.56;
-const FILL: f32 = 0.16;
+const KEY_DIR: [f32; 3] = [-0.58, 0.70, 0.42];
+const FILL_DIR: [f32; 3] = [0.78, 0.22, 0.30];
+const AMBIENT_DARK: f32 = 0.14;
+const AMBIENT_LIGHT: f32 = 0.11;
+const KEY_DARK: f32 = 1.05;
+const KEY_LIGHT: f32 = 1.00;
+const FILL: f32 = 0.22;
 /// Soft bounce from below so undersides never go fully black.
-const BOUNCE: f32 = 0.14;
-const SHININESS: i32 = 24;
-const RIM_RGB: [f32; 3] = [0.45, 0.62, 1.0];
+const BOUNCE: f32 = 0.09;
+const SHININESS: i32 = 48;
+/// Subtle warm key / cool fill tint for natural plastic separation.
+const KEY_TINT: [f32; 3] = [1.03, 1.00, 0.95];
+const FILL_TINT: [f32; 3] = [0.92, 0.96, 1.05];
+/// Theme-aware rim light (stronger cool rim on dark canvas, gentle neutral rim on light).
+const RIM_RGB_DARK: [f32; 3] = [0.58, 0.74, 1.0];
+const RIM_STRENGTH_DARK: f32 = 0.28;
+const RIM_RGB_LIGHT: [f32; 3] = [0.85, 0.87, 0.90];
+const RIM_STRENGTH_LIGHT: f32 = 0.10;
+
+/// Linear → sRGB tone-map LUT domain (covers HDR highlights up to 2.5 before soft roll-off).
+const LIN_LUT_LEN: usize = 4096;
+const LIN_LUT_MAX: f32 = 2.5;
+const LIN_LUT_SCALE: f32 = (LIN_LUT_LEN - 1) as f32 / LIN_LUT_MAX;
+
+fn srgb_to_linear_scalar(s: f32) -> f32 {
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_scalar(l: f32) -> f32 {
+    let l = l.clamp(0.0, 1.0);
+    if l <= 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+struct ColorLuts {
+    to_lin: [f32; 256],
+    to_srgb: [u8; LIN_LUT_LEN],
+}
+
+fn color_luts() -> &'static ColorLuts {
+    static LUTS: std::sync::OnceLock<ColorLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut to_lin = [0.0f32; 256];
+        for (i, slot) in to_lin.iter_mut().enumerate() {
+            *slot = srgb_to_linear_scalar(i as f32 * (1.0 / 255.0));
+        }
+        let mut to_srgb = [0u8; LIN_LUT_LEN];
+        // Slight filmic white-point roll-off so lit white plastic reads bright without clipping.
+        const WHITE_POINT_SQ: f32 = 2.2 * 2.2;
+        for (i, slot) in to_srgb.iter_mut().enumerate() {
+            let x = (i as f32 / LIN_LUT_SCALE) * 1.10;
+            let mapped = x * (1.0 + x / WHITE_POINT_SQ) / (1.0 + x);
+            *slot = (linear_to_srgb_scalar(mapped) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        ColorLuts { to_lin, to_srgb }
+    })
+}
+
+#[inline(always)]
+fn encode_srgb(luts: &ColorLuts, v: f32) -> u8 {
+    let idx = (v * LIN_LUT_SCALE).clamp(0.0, (LIN_LUT_LEN - 1) as f32) as usize;
+    luts.to_srgb[idx]
+}
+
+#[derive(Clone, Copy)]
+struct LightingParams {
+    rim_rgb: [f32; 3],
+}
+
+impl LightingParams {
+    fn for_theme(is_dark: bool) -> Self {
+        if is_dark {
+            Self {
+                rim_rgb: RIM_RGB_DARK,
+            }
+        } else {
+            Self {
+                rim_rgb: RIM_RGB_LIGHT,
+            }
+        }
+    }
+}
 
 /// Orientation that shows the controller's face square-on to the camera, the way the flat
 /// 2D controller stage draws it (triggers at the top). Used as the hand-off pose when the
@@ -266,8 +350,9 @@ struct ScreenVert {
     /// Pre-multiplied texture coordinates `(u * iw, v * iw)`.
     uw: f32,
     vw: f32,
-    /// Shading terms: diffuse, specular, rim (pre-scaled by 0.22), accent glow (pre-scaled by GLOW_MIX).
-    diff: f32,
+    /// Shading terms in linear space: key diffuse, fill/ambient/bounce diffuse, specular, rim, accent glow.
+    diff_k: f32,
+    diff_f: f32,
     spec: f32,
     rim: f32,
     glow: f32,
@@ -596,6 +681,14 @@ impl Renderer {
         let mut vert_min_y = f32::INFINITY;
         let mut vert_max_y = f32::NEG_INFINITY;
 
+        let (ambient, key_strength, rim_strength) = if pose.is_dark {
+            (AMBIENT_DARK, KEY_DARK, RIM_STRENGTH_DARK)
+        } else {
+            (AMBIENT_LIGHT, KEY_LIGHT, RIM_STRENGTH_LIGHT)
+        };
+        let luts = color_luts();
+        let lighting = LightingParams::for_theme(pose.is_dark);
+
         for (i, v) in self.model.mesh.verts.iter().enumerate() {
             let pi = part_of_vert[i];
             let (pos, nrm, glow) = if pi == u8::MAX {
@@ -646,7 +739,8 @@ impl Renderer {
             let ndl = (nrm[0] * key_l[0] + nrm[1] * key_l[1] + nrm[2] * key_l[2]).max(0.0);
             let ndf = (nrm[0] * fill_l[0] + nrm[1] * fill_l[1] + nrm[2] * fill_l[2]).max(0.0);
             let ndb = (nrm[0] * bounce_l[0] + nrm[1] * bounce_l[1] + nrm[2] * bounce_l[2]).max(0.0);
-            let diff = AMBIENT + KEY * ndl + FILL * ndf + BOUNCE * ndb;
+            let diff_k = key_strength * ndl;
+            let diff_f = ambient + FILL * ndf + BOUNCE * ndb;
 
             let spec = if ndl > 0.0 {
                 let hx = key_l[0] + vx;
@@ -668,10 +762,7 @@ impl Renderer {
             };
             let ndv = (nrm[0] * vx + nrm[1] * vy + nrm[2] * vz).min(1.0).max(0.0);
             let om = 1.0 - ndv;
-            // Pre-scale specular and rim into [0, 255] colour space so pixel shading avoids
-            // redundant `/ 255.0` and `* 255.0` conversions on every channel.
-            let spec255 = spec * 255.0;
-            let rim255 = (om * om * om) * (0.22 * 255.0);
+            let rim = (om * om * om) * rim_strength;
 
             self.screen[i] = ScreenVert {
                 x: sx,
@@ -679,16 +770,26 @@ impl Renderer {
                 iw,
                 uw: v.uv[0] * iw,
                 vw: v.uv[1] * iw,
-                diff,
-                spec: spec255,
-                rim: rim255,
+                diff_k,
+                diff_f,
+                spec,
+                rim,
                 glow,
             };
         }
 
-        let lightbar255 = pose
-            .lightbar
-            .map(|c| [c[0] * 255.0, c[1] * 255.0, c[2] * 255.0]);
+        let lightbar_lin = pose.lightbar.map(|c| {
+            [
+                srgb_to_linear_scalar(c[0].clamp(0.0, 1.0)),
+                srgb_to_linear_scalar(c[1].clamp(0.0, 1.0)),
+                srgb_to_linear_scalar(c[2].clamp(0.0, 1.0)),
+            ]
+        });
+        let glow_lin = [
+            srgb_to_linear_scalar((pose.glow_rgb[0] * (1.0 / 255.0)).clamp(0.0, 1.0)),
+            srgb_to_linear_scalar((pose.glow_rgb[1] * (1.0 / 255.0)).clamp(0.0, 1.0)),
+            srgb_to_linear_scalar((pose.glow_rgb[2] * (1.0 / 255.0)).clamp(0.0, 1.0)),
+        ];
         let w_max = w as f32 - 1.0;
         let h_max = h as f32 - 1.0;
         let mut dirty = DirtyRect::EMPTY;
@@ -750,7 +851,10 @@ impl Renderer {
                     materials[t.mat as usize],
                     t.has_emit,
                     textures,
-                    lightbar255,
+                    lightbar_lin,
+                    glow_lin,
+                    luts,
+                    lighting,
                 );
             }
             self.prev_dirty = dirty;
@@ -847,7 +951,10 @@ impl Renderer {
                                 materials[t.mat as usize],
                                 t.has_emit,
                                 textures,
-                                lightbar255,
+                                lightbar_lin,
+                                glow_lin,
+                                luts,
+                                lighting,
                             );
                         }
                     };
@@ -880,34 +987,51 @@ fn dispatch_tri(
     mat: super::mesh::Material,
     tri_has_emit: bool,
     textures: &[Texture],
-    lightbar255: Option<[f32; 3]>,
+    lightbar_lin: Option<[f32; 3]>,
+    glow_lin: [f32; 3],
+    luts: &ColorLuts,
+    lighting: LightingParams,
 ) {
     let has_glow = v[0].glow != 0.0 || v[1].glow != 0.0 || v[2].glow != 0.0;
     match mat.albedo {
         Albedo::Tex(k) => {
             let tex = &textures[k as usize];
-            let has_emit = tri_has_emit && lightbar255.is_some();
+            let has_emit = tri_has_emit && lightbar_lin.is_some();
             match (has_emit, has_glow) {
                 (false, false) => raster_tri_tex::<false, false>(
-                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar255,
+                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar_lin,
+                    glow_lin, luts, lighting,
                 ),
                 (true, false) => raster_tri_tex::<true, false>(
-                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar255,
+                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar_lin,
+                    glow_lin, luts, lighting,
                 ),
                 (false, true) => raster_tri_tex::<false, true>(
-                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar255,
+                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar_lin,
+                    glow_lin, luts, lighting,
                 ),
                 (true, true) => raster_tri_tex::<true, true>(
-                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar255,
+                    color, depth, w, band_h, y_offset, v, area, bbox, tex, mat.spec, lightbar_lin,
+                    glow_lin, luts, lighting,
                 ),
             }
         }
         Albedo::Solid(c) => {
-            let c255 = [c[0] * 255.0, c[1] * 255.0, c[2] * 255.0];
+            let c_lin = [
+                srgb_to_linear_scalar(c[0].clamp(0.0, 1.0)),
+                srgb_to_linear_scalar(c[1].clamp(0.0, 1.0)),
+                srgb_to_linear_scalar(c[2].clamp(0.0, 1.0)),
+            ];
             if has_glow {
-                raster_tri_solid::<true>(color, depth, w, band_h, y_offset, v, area, bbox, c255, mat.spec);
+                raster_tri_solid::<true>(
+                    color, depth, w, band_h, y_offset, v, area, bbox, c_lin, mat.spec, glow_lin,
+                    luts, lighting,
+                );
             } else {
-                raster_tri_solid::<false>(color, depth, w, band_h, y_offset, v, area, bbox, c255, mat.spec);
+                raster_tri_solid::<false>(
+                    color, depth, w, band_h, y_offset, v, area, bbox, c_lin, mat.spec, glow_lin,
+                    luts, lighting,
+                );
             }
         }
     }
@@ -927,57 +1051,68 @@ fn shade_tex_pixel<const HAS_EMIT: bool, const HAS_GLOW: bool>(
     iw: f32,
     tex: &Texture,
     mat_spec: f32,
-    lightbar255: Option<[f32; 3]>,
+    lightbar_lin: Option<[f32; 3]>,
+    glow_lin: [f32; 3],
+    luts: &ColorLuts,
+    lighting: LightingParams,
 ) -> [u8; 4] {
-    let diff = v[2].diff + b0 * (v[0].diff - v[2].diff) + b1 * (v[1].diff - v[2].diff);
+    let diff_k = v[2].diff_k + b0 * (v[0].diff_k - v[2].diff_k) + b1 * (v[1].diff_k - v[2].diff_k);
+    let diff_f = v[2].diff_f + b0 * (v[0].diff_f - v[2].diff_f) + b1 * (v[1].diff_f - v[2].diff_f);
     let spec = (v[2].spec + b0 * (v[0].spec - v[2].spec) + b1 * (v[1].spec - v[2].spec)) * mat_spec;
     let rim = v[2].rim + b0 * (v[0].rim - v[2].rim) + b1 * (v[1].rim - v[2].rim);
     let inv = 1.0 / iw;
     let u = (v[2].uw + b0 * (v[0].uw - v[2].uw) + b1 * (v[1].uw - v[2].uw)) * inv;
     let vv = (v[2].vw + b0 * (v[0].vw - v[2].vw) + b1 * (v[1].vw - v[2].vw)) * inv;
 
-    let (mut r, mut g, mut b, emit_u8) = if HAS_EMIT {
+    let (sr, sg, sb, emit_u8) = if HAS_EMIT {
         let s = tex.sample(u, vv);
-        (
-            s[0] as f32 * diff + spec + rim * RIM_RGB[0],
-            s[1] as f32 * diff + spec + rim * RIM_RGB[1],
-            s[2] as f32 * diff + spec + rim * RIM_RGB[2],
-            s[3],
-        )
+        (s[0], s[1], s[2], s[3])
     } else {
         let s = tex.sample_rgb(u, vv);
-        (
-            s[0] as f32 * diff + spec + rim * RIM_RGB[0],
-            s[1] as f32 * diff + spec + rim * RIM_RGB[1],
-            s[2] as f32 * diff + spec + rim * RIM_RGB[2],
-            0,
-        )
+        (s[0], s[1], s[2], 0)
     };
+    let ar = luts.to_lin[sr as usize];
+    let ag = luts.to_lin[sg as usize];
+    let ab = luts.to_lin[sb as usize];
+
+    let mut r = ar * (diff_k * KEY_TINT[0] + diff_f * FILL_TINT[0])
+        + spec * KEY_TINT[0]
+        + rim * lighting.rim_rgb[0];
+    let mut g = ag * (diff_k * KEY_TINT[1] + diff_f * FILL_TINT[1])
+        + spec * KEY_TINT[1]
+        + rim * lighting.rim_rgb[1];
+    let mut b = ab * (diff_k * KEY_TINT[2] + diff_f * FILL_TINT[2])
+        + spec * KEY_TINT[2]
+        + rim * lighting.rim_rgb[2];
 
     if HAS_EMIT && emit_u8 > 0 {
-        if let Some(tint255) = lightbar255 {
+        if let Some(tint_lin) = lightbar_lin {
             let emit = emit_u8 as f32 * (1.0 / 255.0);
             let one_minus_e = 1.0 - emit;
-            let d_scale = 0.85 + 0.3 * diff;
-            let e_boost = (0.18 * 255.0) * emit * emit;
-            r = r * one_minus_e + (tint255[0] * d_scale + e_boost) * emit;
-            g = g * one_minus_e + (tint255[1] * d_scale + e_boost) * emit;
-            b = b * one_minus_e + (tint255[2] * d_scale + e_boost) * emit;
+            let d_scale = 0.85 + 0.25 * (diff_k + diff_f);
+            let e_boost = 0.14 * emit * emit;
+            r = r * one_minus_e + (tint_lin[0] * d_scale + e_boost) * emit;
+            g = g * one_minus_e + (tint_lin[1] * d_scale + e_boost) * emit;
+            b = b * one_minus_e + (tint_lin[2] * d_scale + e_boost) * emit;
         }
     }
 
     if HAS_GLOW {
         let gw = v[2].glow + b0 * (v[0].glow - v[2].glow) + b1 * (v[1].glow - v[2].glow);
         if gw > 0.0 {
-            let gd = 0.55 + 0.45 * diff;
-            r += (GLOW_RGB_255[0] * gd - r) * gw;
-            g += (GLOW_RGB_255[1] * gd - g) * gw;
-            b += (GLOW_RGB_255[2] * gd - b) * gw;
+            let gd = 0.55 + 0.35 * (diff_k + diff_f);
+            r += (glow_lin[0] * gd - r) * gw;
+            g += (glow_lin[1] * gd - g) * gw;
+            b += (glow_lin[2] * gd - b) * gw;
         }
     }
 
-    // Rust's `f32 as u8` is saturating on [0, 255] (with NaN -> 0), avoiding extra min/max ops.
-    [(r + 0.5) as u8, (g + 0.5) as u8, (b + 0.5) as u8, 255]
+    [
+        encode_srgb(luts, r),
+        encode_srgb(luts, g),
+        encode_srgb(luts, b),
+        255,
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,7 +1127,10 @@ fn raster_tri_tex<const HAS_EMIT: bool, const HAS_GLOW: bool>(
     bbox: (i32, i32, i32, i32),
     tex: &Texture,
     mat_spec: f32,
-    lightbar255: Option<[f32; 3]>,
+    lightbar_lin: Option<[f32; 3]>,
+    glow_lin: [f32; 3],
+    luts: &ColorLuts,
+    lighting: LightingParams,
 ) {
     let (min_x, max_x, min_y, max_y) = bbox;
     let w_usize = w as usize;
@@ -1031,8 +1169,18 @@ fn raster_tri_tex<const HAS_EMIT: bool, const HAS_GLOW: bool>(
             let d_slot = depth.get_unchecked_mut(idx);
             if iw > *d_slot {
                 *d_slot = iw;
-                *color.get_unchecked_mut(idx) =
-                    shade_tex_pixel::<HAS_EMIT, HAS_GLOW>(&v, b0, b1, iw, tex, mat_spec, lightbar255);
+                *color.get_unchecked_mut(idx) = shade_tex_pixel::<HAS_EMIT, HAS_GLOW>(
+                    &v,
+                    b0,
+                    b1,
+                    iw,
+                    tex,
+                    mat_spec,
+                    lightbar_lin,
+                    glow_lin,
+                    luts,
+                    lighting,
+                );
             }
         }
         return;
@@ -1082,7 +1230,10 @@ fn raster_tri_tex<const HAS_EMIT: bool, const HAS_GLOW: bool>(
                             iw,
                             tex,
                             mat_spec,
-                            lightbar255,
+                            lightbar_lin,
+                            glow_lin,
+                            luts,
+                            lighting,
                         );
                     }
                 }
@@ -1106,8 +1257,11 @@ fn raster_tri_solid<const HAS_GLOW: bool>(
     v: [ScreenVert; 3],
     area: f32,
     bbox: (i32, i32, i32, i32),
-    alb255: [f32; 3],
+    alb_lin: [f32; 3],
     mat_spec: f32,
+    glow_lin: [f32; 3],
+    luts: &ColorLuts,
+    lighting: LightingParams,
 ) {
     let (min_x, max_x, min_y, max_y) = bbox;
     let w_usize = w as usize;
@@ -1154,30 +1308,44 @@ fn raster_tri_solid<const HAS_GLOW: bool>(
                     let d_slot = depth.get_unchecked_mut(idx);
                     if iw > *d_slot {
                         *d_slot = iw;
-                        let diff =
-                            v[2].diff + b0 * (v[0].diff - v[2].diff) + b1 * (v[1].diff - v[2].diff);
+                        let diff_k = v[2].diff_k
+                            + b0 * (v[0].diff_k - v[2].diff_k)
+                            + b1 * (v[1].diff_k - v[2].diff_k);
+                        let diff_f = v[2].diff_f
+                            + b0 * (v[0].diff_f - v[2].diff_f)
+                            + b1 * (v[1].diff_f - v[2].diff_f);
                         let spec = (v[2].spec
                             + b0 * (v[0].spec - v[2].spec)
                             + b1 * (v[1].spec - v[2].spec))
                             * mat_spec;
                         let rim =
                             v[2].rim + b0 * (v[0].rim - v[2].rim) + b1 * (v[1].rim - v[2].rim);
-                        let mut r = alb255[0] * diff + spec + rim * RIM_RGB[0];
-                        let mut g = alb255[1] * diff + spec + rim * RIM_RGB[1];
-                        let mut b = alb255[2] * diff + spec + rim * RIM_RGB[2];
+                        let mut r = alb_lin[0] * (diff_k * KEY_TINT[0] + diff_f * FILL_TINT[0])
+                            + spec * KEY_TINT[0]
+                            + rim * lighting.rim_rgb[0];
+                        let mut g = alb_lin[1] * (diff_k * KEY_TINT[1] + diff_f * FILL_TINT[1])
+                            + spec * KEY_TINT[1]
+                            + rim * lighting.rim_rgb[1];
+                        let mut b = alb_lin[2] * (diff_k * KEY_TINT[2] + diff_f * FILL_TINT[2])
+                            + spec * KEY_TINT[2]
+                            + rim * lighting.rim_rgb[2];
                         if HAS_GLOW {
                             let gw = v[2].glow
                                 + b0 * (v[0].glow - v[2].glow)
                                 + b1 * (v[1].glow - v[2].glow);
                             if gw > 0.0 {
-                                let gd = 0.55 + 0.45 * diff;
-                                r += (GLOW_RGB_255[0] * gd - r) * gw;
-                                g += (GLOW_RGB_255[1] * gd - g) * gw;
-                                b += (GLOW_RGB_255[2] * gd - b) * gw;
+                                let gd = 0.55 + 0.35 * (diff_k + diff_f);
+                                r += (glow_lin[0] * gd - r) * gw;
+                                g += (glow_lin[1] * gd - g) * gw;
+                                b += (glow_lin[2] * gd - b) * gw;
                             }
                         }
-                        *color.get_unchecked_mut(idx) =
-                            [(r + 0.5) as u8, (g + 0.5) as u8, (b + 0.5) as u8, 255];
+                        *color.get_unchecked_mut(idx) = [
+                            encode_srgb(luts, r),
+                            encode_srgb(luts, g),
+                            encode_srgb(luts, b),
+                            255,
+                        ];
                     }
                 }
             } else if entered {

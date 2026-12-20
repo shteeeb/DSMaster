@@ -1,46 +1,347 @@
-use gpui::{BoxShadow, Hsla, Rgba, point, px, rgb, rgba};
+use gpui::{App, BoxShadow, Global, Hsla, Pixels, Rgba, WindowAppearance, point, px, rgb, rgba};
 
-pub const FONT_SANS: &str = "DM Sans";
+use crate::engine::profiles_store::ThemeMode;
 
-// Quiet cool-graphite neutral ramp (surface steps + 7% hairlines, zero glow)
-pub const RAIL_BG: u32 = 0x101214; // Far-left icon rail & custom frameless titlebar
-pub const WELL_BG: u32 = 0x15171A; // Recessed instrument wells (numeric pills, graphs, trays)
-pub const CANVAS_BG: u32 = 0x171A1C; // Open workspace canvas behind controller stage & cards
-pub const DRAWER_BG: u32 = 0x1C1F23; // Left configuration drawer
-pub const SURFACE: u32 = 0x222428; // Top bar & section cards
-pub const SURFACE_ALT: u32 = 0x2A2D33; // Elevated buttons, device card, active nav row
-pub const SURFACE_HOVER: u32 = 0x333740; // Hover & active segmented control fill
-pub const BORDER: u32 = 0x2B2E36; // Quiet structural hairline (~7% contrast step)
-pub const BORDER_STRONG: u32 = 0x3E434E; // Active control & rim hairline
+pub const FONT_SANS: &str = "Source Sans 3";
+pub const FONT_MONO: &str = "JetBrains Mono";
 
-// Three text roles from the graphite ramp (all >= 4.5:1 WCAG AA)
-pub const TEXT: u32 = 0xF0F2F5;
-pub const TEXT_SECONDARY: u32 = 0xA8B0BC;
-pub const TEXT_MUTED: u32 = 0x828B99;
+/// Shared Spectrum layout metrics (4px grid, compact desktop density).
+pub mod metrics {
+    use gpui::{Pixels, px};
 
-// Single primary hardware accent: PlayStation Cobalt Blue (WCAG AA on dark surfaces & solid CTAs)
-pub const ACCENT: u32 = 0x5898FA; // Luminous cobalt for telemetry numerals, curves, gauges, checkmarks (5.5:1 on cards)
-pub const ACCENT_SOLID: u32 = 0x2667D4; // Rich cobalt for solid primary CTA & enabled toggle track (5.3:1 with white ink)
-pub const ACCENT_SOLID_HOVER: u32 = 0x3274E2;
-pub const ACCENT_FG: u32 = 0xFFFFFF; // Crisp white ink on solid cobalt surfaces
+    pub const CONTROL_H_SM: Pixels = px(28.0);
+    pub const CONTROL_H_MD: Pixels = px(32.0);
+    pub const LIST_ROW_H: Pixels = px(36.0);
+    pub const RADIUS_XS: Pixels = px(4.0);
+    pub const RADIUS_SM: Pixels = px(6.0);
+    pub const RADIUS_MD: Pixels = px(8.0);
+    pub const FOCUS_RING_W: Pixels = px(2.0);
+}
 
-// Calm secondary calibration tone (quiet silver-slate for anti-deadzone vs blue deadzone)
-pub const ZONE_SECONDARY: u32 = 0x94A0B4;
-pub const ZONE_BLUE: u32 = 0x3B82F6; // Native PlayStation lightbar default color
+/// Runtime UI theme combining an Adobe Spectrum-inspired neutral ramp with
+/// DSMaster's bespoke Midnight Slate (Dark) and Daylight (Light) palettes.
+///
+/// Stored as a GPUI [`Global`] and read via [`Theme::of`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Theme {
+    pub is_dark: bool,
+    pub mode: ThemeMode,
 
-// Toned semantic colors (solid muted surfaces + quiet borders, zero neon rims)
-pub const SUCCESS: u32 = 0x4CC38A;
+    // Spectrum-inspired neutral scale ramp
+    pub gray_25: u32,
+    pub gray_50: u32,
+    pub gray_75: u32,
+    pub gray_100: u32,
+    pub gray_200: u32,
+    pub gray_300: u32,
+    pub gray_400: u32,
+    pub gray_500: u32,
+    pub gray_600: u32,
+    pub gray_700: u32,
+    pub gray_800: u32,
+    pub gray_900: u32,
 
-pub const WARN: u32 = 0xE5A83B;
-pub const WARN_SURFACE: u32 = 0x272219;
-pub const WARN_BORDER: u32 = 0x4D4026;
+    // Bespoke Glacial Teal accent & focus ring
+    pub accent_default: u32,
+    pub accent_hover: u32,
+    pub accent_down: u32,
+    pub accent_subtle: Rgba,
+    pub accent_fg: u32,
+    pub focus_ring: u32,
 
-pub const DANGER: u32 = 0xE56B6F;
-pub const DANGER_SURFACE: u32 = 0x251A1C;
-pub const DANGER_SURFACE_HOVER: u32 = 0x332124;
-pub const DANGER_BORDER: u32 = 0x4E2C30;
+    // Hardware & status semantics
+    pub informative: u32,
+    pub positive: u32,
+    pub notice: u32,
+    pub negative: u32,
+    pub neutral_dot: u32,
 
-pub const CLOSE_HOVER: u32 = 0xC42B1C; // Native Windows close button hover
+    // Soft semantic alert/destructive surfaces
+    pub warn_surface: u32,
+    pub warn_border: u32,
+    pub danger_surface: u32,
+    pub danger_surface_hover: u32,
+    pub danger_border: u32,
+    pub close_hover: u32,
+
+    // Semantic surface & border mappings
+    pub bg_outer: u32,
+    pub bg_canvas: u32,
+    pub bg_panel: u32,
+    pub bg_popover: u32,
+    pub bg_control: u32,
+    pub bg_control_hover: u32,
+    pub bg_selected_subtle: Rgba,
+    pub border_divider: u32,
+    pub border_field: u32,
+    pub border_field_hover: u32,
+
+    // Text hierarchy
+    pub text_heading: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+
+    // DualSense illustration & calibration tones
+    pub ds_shell_top: u32,
+    pub ds_shell_mid: u32,
+    pub ds_shell_bot: u32,
+    pub ds_touchpad_top: u32,
+    pub ds_touchpad_bot: u32,
+    pub zone_secondary: u32,
+    pub zone_blue: u32,
+}
+
+impl Global for Theme {}
+
+impl Theme {
+    /// Midnight Slate dark palette with Glacial Teal accent.
+    pub fn dark() -> Self {
+        Self::dark_with_mode(ThemeMode::Dark)
+    }
+
+    fn dark_with_mode(mode: ThemeMode) -> Self {
+        let gray_25 = 0x0A0C10;
+        let gray_50 = 0x101217;
+        let gray_75 = 0x161920;
+        let gray_100 = 0x1D212B;
+        let gray_200 = 0x242936;
+        let gray_300 = 0x282E3B;
+        let gray_400 = 0x353C4C;
+        let gray_500 = 0x4C5569;
+        let gray_600 = 0x6E788F;
+        let gray_700 = 0x9BA4B8;
+        let gray_800 = 0xD8DEE9;
+        let gray_900 = 0xF0F4F8;
+
+        Self {
+            is_dark: true,
+            mode,
+            gray_25,
+            gray_50,
+            gray_75,
+            gray_100,
+            gray_200,
+            gray_300,
+            gray_400,
+            gray_500,
+            gray_600,
+            gray_700,
+            gray_800,
+            gray_900,
+
+            accent_default: 0x38B2A6,
+            accent_hover: 0x47C4B7,
+            accent_down: 0x2B988D,
+            accent_subtle: color_alpha(0x38B2A6, 0x24), // ~14%
+            accent_fg: 0x091312,
+            focus_ring: 0x52CFC2,
+
+            informative: 0x38B2A6,
+            positive: 0x43C59E,
+            notice: 0xE2A44C,
+            negative: 0xE06C75,
+            neutral_dot: gray_600,
+
+            warn_surface: 0x262016,
+            warn_border: 0x4F3E22,
+            danger_surface: 0x26191C,
+            danger_surface_hover: 0x342025,
+            danger_border: 0x542E34,
+            close_hover: 0xC42B1C,
+
+            bg_outer: 0x090A0E,
+            bg_canvas: gray_50,
+            bg_panel: gray_75,
+            bg_popover: gray_75,
+            bg_control: gray_100,
+            bg_control_hover: gray_200,
+            bg_selected_subtle: color_alpha(gray_800, 0x0F), // ~6%
+            border_divider: gray_300,
+            border_field: gray_500,
+            border_field_hover: gray_600,
+
+            text_heading: gray_900,
+            text_primary: gray_800,
+            text_secondary: gray_700,
+            text_muted: gray_600,
+
+            ds_shell_top: 0xD6DBE3,
+            ds_shell_mid: 0xBBC2CD,
+            ds_shell_bot: 0x9199A8,
+            ds_touchpad_top: 0xCBD1DB,
+            ds_touchpad_bot: 0xADB4C2,
+            zone_secondary: 0x94A0B4,
+            zone_blue: 0x3B82F6,
+        }
+    }
+
+    /// Daylight light palette with deeper Glacial Teal accent.
+    #[allow(dead_code)]
+    pub fn light() -> Self {
+        Self::light_with_mode(ThemeMode::Light)
+    }
+
+    fn light_with_mode(mode: ThemeMode) -> Self {
+        let gray_25 = 0xFFFFFF;
+        let gray_50 = 0xF0F2F6;
+        let gray_75 = 0xFAFBFD;
+        let gray_100 = 0xEEF1F6;
+        let gray_200 = 0xE2E6EF;
+        let gray_300 = 0xD3D9E4;
+        let gray_400 = 0xBCC4D3;
+        let gray_500 = 0x8A94A8;
+        let gray_600 = 0x687387;
+        let gray_700 = 0x4C5568;
+        let gray_800 = 0x222733;
+        let gray_900 = 0x10131A;
+
+        Self {
+            is_dark: false,
+            mode,
+            gray_25,
+            gray_50,
+            gray_75,
+            gray_100,
+            gray_200,
+            gray_300,
+            gray_400,
+            gray_500,
+            gray_600,
+            gray_700,
+            gray_800,
+            gray_900,
+
+            accent_default: 0x128C80,
+            accent_hover: 0x0E766C,
+            accent_down: 0x0A6058,
+            accent_subtle: color_alpha(0x128C80, 0x1C), // ~11%
+            accent_fg: 0xFFFFFF,
+            focus_ring: 0x128C80,
+
+            informative: 0x128C80,
+            positive: 0x158F65,
+            notice: 0xC97B16,
+            negative: 0xCF444F,
+            neutral_dot: gray_600,
+
+            warn_surface: 0xFDF5E8,
+            warn_border: 0xE7C58C,
+            danger_surface: 0xFDEEEF,
+            danger_surface_hover: 0xF9D9DC,
+            danger_border: 0xE7A4AA,
+            close_hover: 0xC42B1C,
+
+            bg_outer: 0xDFE3EB,
+            bg_canvas: gray_50,
+            bg_panel: gray_75,
+            bg_popover: gray_25,
+            bg_control: gray_25,
+            bg_control_hover: gray_200,
+            bg_selected_subtle: color_alpha(gray_900, 0x0D), // ~5%
+            border_divider: gray_300,
+            border_field: gray_500,
+            border_field_hover: gray_600,
+
+            text_heading: gray_900,
+            text_primary: gray_800,
+            text_secondary: gray_700,
+            text_muted: gray_600,
+
+            ds_shell_top: 0xE8EBF0,
+            ds_shell_mid: 0xD4D8E0,
+            ds_shell_bot: 0xB4BAC4,
+            ds_touchpad_top: 0xDFE3EA,
+            ds_touchpad_bot: 0xC6CBD4,
+            zone_secondary: 0x64748B,
+            zone_blue: 0x2563EB,
+        }
+    }
+
+    /// Resolves a [`ThemeMode`] against the platform [`WindowAppearance`].
+    pub fn resolve(mode: ThemeMode, appearance: WindowAppearance) -> Self {
+        let use_dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        if use_dark {
+            Self::dark_with_mode(mode)
+        } else {
+            Self::light_with_mode(mode)
+        }
+    }
+
+    /// Reads the active [`Theme`] from GPUI's global state.
+    #[inline]
+    pub fn of(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_else(Self::dark)
+    }
+
+    /// Accent color in 0..=255 float RGB for the 3D DualSense software rasterizer.
+    #[inline]
+    pub fn accent_rgb_f32(&self) -> [f32; 3] {
+        [
+            ((self.accent_default >> 16) & 0xFF) as f32,
+            ((self.accent_default >> 8) & 0xFF) as f32,
+            (self.accent_default & 0xFF) as f32,
+        ]
+    }
+
+    /// Elevation shadow for floating tooltips and picker popovers.
+    pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
+        let alpha = if self.is_dark { 0x58 } else { 0x22 };
+        vec![BoxShadow {
+            color: hsla_alpha(0x000000, alpha),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(14.0),
+            spread_radius: px(0.0),
+        }]
+    }
+
+    /// Subtle lift shadow for the active pill inside `SpSegmentedControl`.
+    pub fn segmented_active_shadow(&self) -> Vec<BoxShadow> {
+        let alpha = if self.is_dark { 0x48 } else { 0x1A };
+        vec![BoxShadow {
+            color: hsla_alpha(0x000000, alpha),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }]
+    }
+
+    /// Subtle inner contrast outline for light/low-contrast color swatches.
+    pub fn swatch_inner_border(&self) -> Rgba {
+        if self.is_dark {
+            color_alpha(0xFFFFFF, 0x38)
+        } else {
+            color_alpha(0x000000, 0x28)
+        }
+    }
+
+    /// Outer focus ring shadow matching Spectrum's crisp 2px focus indicator.
+    pub fn focus_ring_shadow(&self, offset: Pixels) -> Vec<BoxShadow> {
+        let gap_color = color(self.bg_panel).into();
+        let ring_color = color(self.focus_ring).into();
+        vec![
+            BoxShadow {
+                color: gap_color,
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: offset,
+            },
+            BoxShadow {
+                color: ring_color,
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: offset + metrics::FOCUS_RING_W,
+            },
+        ]
+    }
+}
 
 #[inline]
 pub fn color(hex: u32) -> Rgba {
@@ -55,16 +356,6 @@ pub fn color_alpha(hex: u32, alpha: u8) -> Rgba {
 #[inline]
 pub fn hsla_alpha(hex: u32, alpha: u8) -> Hsla {
     color_alpha(hex, alpha).into()
-}
-
-/// Subtle neutral elevation shadow reserved strictly for floating tooltip overlays
-pub fn overlay_shadow() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: hsla_alpha(0x000000, 0x48),
-        offset: point(px(0.0), px(4.0)),
-        blur_radius: px(12.0),
-        spread_radius: px(0.0),
-    }]
 }
 
 #[inline]
@@ -123,6 +414,69 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relative_luminance(hex: u32) -> f64 {
+        fn channel(byte: u32) -> f64 {
+            let s = (byte as f64) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let r = channel((hex >> 16) & 0xFF);
+        let g = channel((hex >> 8) & 0xFF);
+        let b = channel(hex & 0xFF);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn theme_resolve_respects_mode_and_os_appearance() {
+        let d = Theme::resolve(ThemeMode::Dark, WindowAppearance::Light);
+        assert!(d.is_dark);
+        assert_eq!(d.mode, ThemeMode::Dark);
+
+        let l = Theme::resolve(ThemeMode::Light, WindowAppearance::Dark);
+        assert!(!l.is_dark);
+        assert_eq!(l.mode, ThemeMode::Light);
+
+        let sys_dark = Theme::resolve(ThemeMode::System, WindowAppearance::Dark);
+        assert!(sys_dark.is_dark);
+        assert_eq!(sys_dark.mode, ThemeMode::System);
+
+        let sys_light = Theme::resolve(ThemeMode::System, WindowAppearance::Light);
+        assert!(!sys_light.is_dark);
+        assert_eq!(sys_light.mode, ThemeMode::System);
+    }
+
+    #[test]
+    fn theme_presets_meet_text_and_accent_contrast_targets() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let tag = if theme.is_dark { "dark" } else { "light" };
+            for bg in [theme.bg_canvas, theme.bg_panel, theme.bg_control] {
+                assert!(
+                    contrast_ratio(theme.text_primary, bg) >= 7.0,
+                    "{tag}: text_primary contrast too low on #{bg:06x}"
+                );
+                assert!(
+                    contrast_ratio(theme.text_secondary, bg) >= 4.5,
+                    "{tag}: text_secondary contrast too low on #{bg:06x}"
+                );
+            }
+            // Bold accent button text (14px bold / UI control) must exceed WCAG AA UI/large >= 4.0:1
+            assert!(
+                contrast_ratio(theme.accent_fg, theme.accent_default) >= 4.0,
+                "{tag}: accent_fg contrast too low on accent_default"
+            );
+        }
+    }
 
     #[test]
     fn hsv_rgb_round_trip_for_primaries_and_presets() {

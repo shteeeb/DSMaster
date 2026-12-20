@@ -5,9 +5,13 @@ mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
 pub(crate) mod native_window;
+mod pages;
 mod platform_text;
 mod profiles_page;
+mod remap_diagram;
+mod shell;
 mod sidebar;
+pub mod spectrum;
 mod stage_transition;
 pub mod theme;
 mod toast;
@@ -27,57 +31,37 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
 
 use gpui::{
-    Animation, AnimationExt, App, AsyncApp, Bounds, ClipboardItem, Context, Div, FocusHandle,
-    FontWeight, Global, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
-    Pixels, RenderImage, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
-    WindowHandle, canvas, deferred, div, ease_out_quint, point, prelude::*, px, relative,
+    App, AsyncApp, Bounds, Context, Div, FocusHandle, FontWeight, Global, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, RenderImage, ScrollHandle,
+    Subscription, Task, Window, WindowControlArea, WindowHandle, canvas, div, point, prelude::*,
+    px, relative,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
-use self::icons::{
-    check_icon, chevron_down_icon, gamepad_icon, win_close_icon, win_max_icon, win_min_icon,
-};
+use self::icons::{win_close_icon, win_max_icon, win_min_icon};
+use self::spectrum::{FocusGate, MotionPrefs};
 use self::stage_transition::{
     FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
     page_content_frame, stage_frame, transition_ms,
 };
-use self::theme::{
-    ACCENT, ACCENT_FG, ACCENT_SOLID, ACCENT_SOLID_HOVER, BORDER, BORDER_STRONG, CANVAS_BG,
-    CLOSE_HOVER, DANGER, DANGER_BORDER, DANGER_SURFACE, FONT_SANS, RAIL_BG, SUCCESS, SURFACE,
-    SURFACE_ALT, SURFACE_HOVER, TEXT, TEXT_MUTED, TEXT_SECONDARY, WARN, WARN_BORDER, WARN_SURFACE,
-    WELL_BG, ZONE_BLUE, ZONE_SECONDARY, color, color_alpha, hsv_to_rgb, overlay_shadow, rgb_to_hsv,
-    rgb_to_u32,
-};
+use self::theme::{FONT_SANS, Theme, color, color_alpha, hsv_to_rgb, rgb_to_hsv};
 use self::toast::{ToastKind, ToastPayload, show_toast_popup};
-use self::widgets::{
-    SLIDER_SLOTS, danger_button, deadzone_showcase, driver_status_pill, hue_slider_bar,
-    info_kv_tile, meter_row, meter_row_with_width, pill_button,
-    response_curve_chart, rgb_channel_bar, section_card, section_card_with_action,
-    segmented_button, setting_row, slider_bar, status_info_pill, status_inset_pill, subtle_button,
-    sv_color_pad, text_tooltip, toggle_switch, trigger_travel_gauge,
-};
+use self::widgets::{SLIDER_SLOTS, text_tooltip};
 use self::window_chrome::WindowFrame;
 use crate::cloak::HidHideManager;
 use crate::drivers::{DriverInstallJob, DriverInstallPhase, DriverKind};
 use crate::emu::EmulationMode;
 use crate::emu::dualsense::is_usbip_win2_installed;
 use crate::emu::vigem::is_vigem_installed;
-use crate::engine::keyboard::{poll_recorded_hotkey, send_combo_tap};
+use crate::engine::keyboard::poll_recorded_hotkey;
 use crate::engine::profile::{
-    ButtonAction, CustomTriggerMode, DeadzoneShape, GyroAimMode, GyroOutputMode, LightbarMode,
-    MAX_MACRO_STEPS, MOD_ALT, MOD_CTRL, MOD_SHIFT, MacroStep, MediaKey, MicMuteLedOverride,
-    RemappableButton, ResponseCurve, StickTuning, TriggerPreset, format_key_combo,
+    ButtonAction, ControllerProfile, CustomTriggerConfig, MAX_MACRO_STEPS, MacroStep,
+    RemappableButton, TriggerPreset, format_key_combo,
 };
-use crate::engine::profiles_store::{
-    AppConfig, ControllerAppearance, NamedProfile, config_path, load_config, mac_key,
-    open_config_dir,
-    save_config,
-};
+use crate::engine::profiles_store::{AppConfig, NamedProfile, ThemeMode, config_path, mac_key, save_config};
 use crate::engine::session::is_low_battery_alert;
 use crate::engine::{Engine, SeqLock, TelemetrySnapshot};
-use crate::protocol::{
-    BatteryStatus, BtAudioRoute, BtMicRoute, DPad, DualSenseButtons, LedBrightness, Transport,
-};
+use crate::protocol::{BatteryStatus, DPad, DualSenseButtons, Transport};
 
 /// Bitmask over `RemappableButton::TURBO_TARGETS` (`bit i` corresponds to `TURBO_TARGETS[i]`).
 fn turbo_targets_pressed_mask(snap: &TelemetrySnapshot) -> u16 {
@@ -125,25 +109,17 @@ fn detect_newly_pressed_turbo_target(prev_mask: u16, cur_mask: u16) -> Option<Re
         .get(newly_pressed.trailing_zeros() as usize)
         .copied()
 }
-use crate::startup::{is_run_at_startup_enabled, set_run_at_startup};
+use crate::startup::is_run_at_startup_enabled;
 use crate::tray::{SystemTray, TrayAction, TrayState};
 use crate::updater::{
     CURRENT_VERSION, ReleaseInfo, UpdateCheckJob, UpdateCheckOutcome, UpdateInstallJob,
-    UpdateInstallPhase, apply_and_relaunch, open_release_url,
+    UpdateInstallPhase, apply_and_relaunch,
 };
 
-fn override_toggle_with_label(enabled: bool, switch: impl IntoElement) -> Div {
-    let mut row = div().flex().items_center().gap_2();
-    if !enabled {
-        row = row.child(
-            div()
-                .text_xs()
-                .text_color(color(TEXT_MUTED))
-                .whitespace_nowrap()
-                .child("Passthrough"),
-        );
-    }
-    row.child(switch)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionRemapTab {
+    GyroTouchpad,
+    ButtonRemap,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,7 +228,7 @@ const MAX_TRIGGER_DZ_PCT: f32 = 35.0;
 const MAX_GYRO_DZ: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveSlider {
+pub(crate) enum ActiveSlider {
     LeftInner,
     LeftAnti,
     RightInner,
@@ -316,6 +292,58 @@ impl ActiveSlider {
             Self::PopupVolume => 26,
             Self::BtIdleMinutes => 27,
         }
+    }
+
+    /// Default normalized ratio (`0.0..=1.0`) for double-click reset on Spectrum sliders.
+    pub(crate) fn default_ratio(self) -> Option<f32> {
+        let p = ControllerProfile::default();
+        let c = AppConfig::default();
+        let ct = CustomTriggerConfig::default();
+        Some(match self {
+            Self::LeftInner | Self::RightInner => (p.left_stick.deadzone / MAX_STICK_DZ).clamp(0.0, 1.0),
+            Self::LeftAnti | Self::RightAnti => (p.left_stick.anti_deadzone / MAX_STICK_DZ).clamp(0.0, 1.0),
+            Self::LeftOuter | Self::RightOuter => (p.left_stick.outer_deadzone / MAX_OUTER_DZ).clamp(0.0, 1.0),
+            Self::Trigger | Self::RightTriggerDz => {
+                ((p.triggers.deadzone as f32 * 100.0 / 255.0) / MAX_TRIGGER_DZ_PCT).clamp(0.0, 1.0)
+            }
+            Self::RumbleStrength => p.rumble_strength.clamp(0.0, 1.0),
+            Self::LightbarBrightness => p.lightbar_brightness.clamp(0.0, 1.0),
+            Self::GyroDeadzone => (p.gyro_deadzone / MAX_GYRO_DZ).clamp(0.0, 1.0),
+            Self::CustomLeftStart | Self::CustomRightStart => (ct.start_position as f32 / 8.0).clamp(0.0, 1.0),
+            Self::CustomLeftEnd | Self::CustomRightEnd => {
+                (ct.end_position.saturating_sub(1) as f32 / 8.0).clamp(0.0, 1.0)
+            }
+            Self::CustomLeftForce | Self::CustomRightForce => {
+                (ct.strength.saturating_sub(1) as f32 / 7.0).clamp(0.0, 1.0)
+            }
+            Self::CustomLeftFreq | Self::CustomRightFreq => {
+                (ct.frequency.saturating_sub(1) as f32 / 99.0).clamp(0.0, 1.0)
+            }
+            Self::BtSpeakerVolume => p.bt_speaker_volume.clamp(0.0, 1.0),
+            Self::BtHapticsGain => p.bt_haptics_gain.clamp(0.0, 1.0),
+            Self::BtMicGain => (p.bt_mic_gain / 2.0).clamp(0.0, 1.0),
+            Self::PopupVolume => (c.popup_volume_percent as f32 / 100.0).clamp(0.0, 1.0),
+            Self::BtIdleMinutes => {
+                (c.bt_idle_disconnect_mins as f32 / BT_IDLE_MAX_MINS as f32).clamp(0.0, 1.0)
+            }
+            Self::HueBar | Self::RedChannel | Self::GreenChannel | Self::BlueChannel => return None,
+        })
+    }
+}
+
+/// Maps `Ctrl+<key>` global navigation shortcuts to their target [`ActivePage`].
+fn shortcut_page_for_key(key: &str) -> Option<ActivePage> {
+    match key.to_ascii_lowercase().as_str() {
+        "1" => Some(ActivePage::QuickSettings),
+        "2" => Some(ActivePage::Sticks),
+        "3" => Some(ActivePage::Triggers),
+        "4" => Some(ActivePage::Audio),
+        "5" => Some(ActivePage::Lighting),
+        "6" => Some(ActivePage::MotionRemap),
+        "7" => Some(ActivePage::DeviceInfo),
+        "8" | "p" => Some(ActivePage::Profiles),
+        "9" | "," => Some(ActivePage::Settings),
+        _ => None,
     }
 }
 
@@ -399,12 +427,6 @@ fn format_connected_notification_body(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TriggerDropdown {
-    Left,
-    Right,
-}
-
 /// Maximum controllers tracked inline in `UiVisibleDigest` without heap allocation.
 const DIGEST_MAX_SIDEBAR: usize = 8;
 
@@ -478,6 +500,8 @@ enum PageExtraDigest {
         orientation_q: [i16; 4],
         gyro_x10: [i32; 3],
         accel_x100: [i32; 3],
+        buttons: DualSenseButtons,
+        dpad: DPad,
     },
     DeviceInfo {
         polling_hz_round: u16,
@@ -492,6 +516,19 @@ enum PageExtraDigest {
     },
 }
 
+/// Digest of the pinned bottom status bar's live fields (visible on every page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusBarDigest {
+    active: bool,
+    is_edge: bool,
+    transport: Transport,
+    battery_percent: u8,
+    battery_status: BatteryStatus,
+    polling_hz_round: u16,
+    connected_secs: u32,
+    audio_route: u8,
+}
+
 /// Zero-allocation digest of all live telemetry fields visibly rendered on the current page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UiVisibleDigest {
@@ -500,6 +537,7 @@ struct UiVisibleDigest {
     show_raw_sticks: bool,
     sidebar_count: usize,
     sidebar: [SidebarEntryDigest; DIGEST_MAX_SIDEBAR],
+    status_bar: Option<StatusBarDigest>,
     stage: Option<StageDigest>,
     extra: PageExtraDigest,
 }
@@ -609,6 +647,8 @@ fn build_visible_digest(
             orientation_q: quantize_orientation(s.orientation),
             gyro_x10: s.gyro_dps.map(|v| (v * 10.0).round() as i32),
             accel_x100: s.accel_g.map(|v| (v * 100.0).round() as i32),
+            buttons: s.buttons,
+            dpad: s.dpad,
         },
         (ActivePage::DeviceInfo, Some(s)) => PageExtraDigest::DeviceInfo {
             polling_hz_round: s.polling_hz.max(0.0).round().min(u16::MAX as f32) as u16,
@@ -624,12 +664,35 @@ fn build_visible_digest(
         _ => PageExtraDigest::None,
     };
 
+    let status_bar = sel.map(|s| {
+        let audio_route = if s.bt_audio_streaming {
+            3
+        } else if s.bt_haptics_streaming {
+            2
+        } else if s.headphone_connected {
+            1
+        } else {
+            0
+        };
+        StatusBarDigest {
+            active: s.active,
+            is_edge: s.is_edge,
+            transport: s.transport,
+            battery_percent: s.battery_percent,
+            battery_status: s.battery_status,
+            polling_hz_round: s.polling_hz.max(0.0).round().min(u16::MAX as f32) as u16,
+            connected_secs: s.connected_secs,
+            audio_route,
+        }
+    });
+
     UiVisibleDigest {
         page,
         selected_idx,
         show_raw_sticks,
         sidebar_count: snapshots.len(),
         sidebar,
+        status_bar,
         stage,
         extra,
     }
@@ -742,6 +805,7 @@ fn check_notifications_for(
     known_sessions: &mut HashMap<u64, KnownSessionInfo>,
     low_battery_notified: &mut HashSet<u64>,
     tray: Option<&SystemTray>,
+    is_dark: bool,
 ) {
     let mut current: HashMap<u64, TelemetrySnapshot> = HashMap::new();
     for &snap in snapshots {
@@ -801,6 +865,7 @@ fn check_notifications_for(
                         play_sound,
                         sound_volume_percent,
                         scale_percent,
+                        is_dark,
                     });
                 } else if let Some(tray) = tray {
                     let model = if snap.is_edge {
@@ -843,6 +908,7 @@ fn check_notifications_for(
                     play_sound,
                     sound_volume_percent,
                     scale_percent,
+                    is_dark,
                 });
             } else if let Some(tray) = tray {
                 let model = if info.is_edge {
@@ -894,6 +960,7 @@ fn check_notifications_for(
                         play_sound,
                         sound_volume_percent,
                         scale_percent,
+                        is_dark,
                     });
                 } else if let Some(tray) = tray {
                     let model = if snap.is_edge {
@@ -1075,6 +1142,7 @@ impl BackgroundStash {
             }
         }
         let edit_mac = self.edit_mac();
+        let is_dark = self.config.theme_mode != ThemeMode::Light;
         check_notifications_for(
             &self.config,
             &self.snapshots,
@@ -1082,6 +1150,7 @@ impl BackgroundStash {
             &mut self.known_sessions,
             &mut self.low_battery_notified,
             self.tray.as_ref(),
+            is_dark,
         );
         let cur_digest = tray_battery_digest(&self.snapshots);
         if eng_changed || cur_digest != self.last_tray_digest {
@@ -1380,6 +1449,11 @@ pub fn start_app(
     start_hidden: bool,
     cx: &mut App,
 ) {
+    cx.set_global(Theme::resolve(
+        initial_config.theme_mode,
+        cx.window_appearance(),
+    ));
+
     let (tray_tx, tray_rx) = crossbeam_channel::bounded::<TrayAction>(32);
     #[cfg(target_os = "linux")]
     crate::tray::register_action_sender(&tray_tx);
@@ -1455,6 +1529,8 @@ pub struct DsMasterView {
     engine_error: Option<String>,
     status_notice: Option<String>,
     status_notice_expires_at: Option<Instant>,
+    status_notice_is_error: bool,
+    low_battery_toast_dismissed: Option<u64>,
     vigem_available: bool,
     hidhide_available: bool,
     vds_available: bool,
@@ -1479,8 +1555,12 @@ pub struct DsMasterView {
     page: ActivePage,
     /// Page the last frame showed; differs from `page` right after a page switch.
     shown_page: ActivePage,
-    /// Page switched away from and when, while its transition animates.
-    page_transition: Option<(ActivePage, Instant)>,
+    /// Stage kind the last frame showed (tracks Motion & Remap sub-tab stage hide/reveal too).
+    shown_stage_kind: StageKind,
+    /// Outgoing `(page, stage_kind)` and timestamp while a transition animates.
+    page_transition: Option<(ActivePage, StageKind, Instant)>,
+    /// Monotonic counter incremented on page changes to key staggered card entrances.
+    page_enter_gen: usize,
     show_raw_sticks: bool,
     selected_remap_src: Option<RemappableButton>,
     /// Profile shown on the Profiles page (`None`: the active one).
@@ -1489,11 +1569,8 @@ pub struct DsMasterView {
     game_picker: Option<profiles_page::GamePicker>,
     /// Profile whose Delete was clicked once and now asks to confirm.
     confirm_delete: Option<String>,
-    /// Top bar profile menu: open, and when it last closed (its outside-click is also
-    /// the trigger's click, which must not reopen it).
-    topbar_profiles_open: bool,
     settings_tab: SettingsTab,
-    topbar_profiles_closed_at: Option<Instant>,
+    motion_tab: MotionRemapTab,
     /// App icons by executable name (`None`: no icon available).
     app_icons: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     recording_hotkey: Option<HotkeyRecordTarget>,
@@ -1519,10 +1596,6 @@ pub struct DsMasterView {
     slider_bounds: Rc<RefCell<[Bounds<Pixels>; SLIDER_SLOTS]>>,
     active_sv_pad: Option<(f32, f32, f32, f32)>,
     sv_pad_bounds: Rc<RefCell<Bounds<Pixels>>>,
-    open_trigger_dropdown: Option<TriggerDropdown>,
-    trigger_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
-    open_turbo_dropdown: bool,
-    turbo_dropdown_bounds: Rc<RefCell<Bounds<Pixels>>>,
     capturing_turbo_button: Option<u16>,
     picker_hsv: (f32, f32, f32),
     main_scroll: ScrollHandle,
@@ -1533,6 +1606,7 @@ pub struct DsMasterView {
     /// (client-side decorations only).
     titlebar_move_pending: bool,
     _window_activation_sub: Subscription,
+    _window_appearance_sub: Subscription,
     _watch_task: Task<()>,
     _startup_update_task: Task<()>,
 }
@@ -1596,6 +1670,13 @@ impl DsMasterView {
             }
             cx.notify();
         });
+        let window_appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
+            let next = Theme::resolve(view.config.theme_mode, window.appearance());
+            if Theme::of(cx) != next {
+                cx.set_global(next);
+                cx.refresh_windows();
+            }
+        });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
         let initial_window_active = window.is_window_active();
@@ -1605,6 +1686,8 @@ impl DsMasterView {
             engine_error,
             status_notice: None,
             status_notice_expires_at: None,
+            status_notice_is_error: false,
+            low_battery_toast_dismissed: None,
             vigem_available,
             hidhide_available,
             vds_available,
@@ -1624,15 +1707,16 @@ impl DsMasterView {
             config,
             page,
             shown_page: page,
+            shown_stage_kind: page.stage_kind(),
             page_transition: None,
+            page_enter_gen: 0,
             show_raw_sticks: false,
-            selected_remap_src: None,
+            selected_remap_src: Some(RemappableButton::Cross),
             profile_view: None,
             game_picker: None,
             confirm_delete: None,
-            topbar_profiles_open: false,
             settings_tab: SettingsTab::General,
-            topbar_profiles_closed_at: None,
+            motion_tab: MotionRemapTab::GyroTouchpad,
             app_icons: RefCell::default(),
             recording_hotkey: None,
             macro_step_delay_ms: 50,
@@ -1657,16 +1741,13 @@ impl DsMasterView {
             slider_bounds: Rc::new(RefCell::new([Bounds::default(); SLIDER_SLOTS])),
             active_sv_pad: None,
             sv_pad_bounds: Rc::new(RefCell::new(Bounds::default())),
-            open_trigger_dropdown: None,
-            trigger_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
-            open_turbo_dropdown: false,
-            turbo_dropdown_bounds: Rc::new(RefCell::new(Bounds::default())),
             capturing_turbo_button: None,
             picker_hsv: initial_hsv,
             main_scroll: ScrollHandle::new(),
             focus_handle,
             titlebar_move_pending: false,
             _window_activation_sub: window_activation_sub,
+            _window_appearance_sub: window_appearance_sub,
             _watch_task: Task::ready(()),
             _startup_update_task: Task::ready(()),
         };
@@ -1852,7 +1933,6 @@ impl DsMasterView {
 
     /// Starts or cancels listening for a controller button press to pick the Turbo target.
     fn toggle_turbo_button_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_turbo_dropdown = false;
         self.recording_hotkey = None;
         if self.capturing_turbo_button.is_some() {
             self.capturing_turbo_button = None;
@@ -1905,7 +1985,6 @@ impl DsMasterView {
         cx: &mut Context<Self>,
     ) {
         self.capturing_turbo_button = None;
-        self.open_turbo_dropdown = false;
         self.recording_hotkey = if self.recording_hotkey == Some(target) {
             None
         } else {
@@ -1929,30 +2008,56 @@ impl DsMasterView {
         if ev.is_held {
             return;
         }
-        if ev.keystroke.key.eq_ignore_ascii_case("escape")
-            && (self.capturing_turbo_button.is_some()
-                || self.open_turbo_dropdown
-                || self.open_trigger_dropdown.is_some())
-        {
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") && self.recording_hotkey.is_none() {
             if self.capturing_turbo_button.take().is_some() {
                 self.set_status_notice("Button selection cancelled", Some(NOTICE_TTL));
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            self.open_turbo_dropdown = false;
-            self.open_trigger_dropdown = None;
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            if self.status_notice.is_some() {
+                self.clear_status_notice();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if let Some(sid) = self.selected_snapshot().and_then(|s| {
+                (!self.handles.is_empty()
+                    && self.low_battery_toast_dismissed != Some(s.session_id)
+                    && is_low_battery_alert(
+                        &self.config.settings_for(self.edit_mac()),
+                        s.battery_percent,
+                        s.battery_status,
+                    ))
+                .then_some(s.session_id)
+            }) {
+                self.low_battery_toast_dismissed = Some(sid);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
-        if cfg!(target_os = "linux")
-            && self.recording_hotkey.is_none()
+        if self.recording_hotkey.is_none()
+            && self.capturing_turbo_button.is_none()
+            && !FocusGate::is_capturing(cx)
             && ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
             && !ev.keystroke.modifiers.shift
-            && ev.keystroke.key.eq_ignore_ascii_case("q")
+            && !ev.keystroke.modifiers.platform
         {
-            cx.stop_propagation();
-            self.quit_app(cx);
-            return;
+            if cfg!(target_os = "linux") && ev.keystroke.key.eq_ignore_ascii_case("q") {
+                cx.stop_propagation();
+                self.quit_app(cx);
+                return;
+            }
+            if let Some(target_page) = shortcut_page_for_key(&ev.keystroke.key) {
+                if self.page != target_page {
+                    self.page = target_page;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
         if !KEY_EVENT_HOTKEY_RECORDING || self.recording_hotkey.is_none() {
             return;
@@ -2083,15 +2188,18 @@ impl DsMasterView {
             play_sound,
             sound_volume_percent: self.config.popup_volume_percent.min(100),
             scale_percent: self.config.popup_scale_percent.clamp(50, 200),
+            is_dark: self.config.theme_mode != ThemeMode::Light,
         }
     }
 
-    fn show_connection_popup(&mut self, payload: ToastPayload, _cx: &mut Context<Self>) {
+    fn show_connection_popup(&mut self, mut payload: ToastPayload, cx: &mut Context<Self>) {
+        payload.is_dark = Theme::of(cx).is_dark;
         show_toast_popup(payload);
     }
 
-    fn check_notifications(&mut self, _cx: &mut Context<Self>) {
+    fn check_notifications(&mut self, cx: &mut Context<Self>) {
         let edit_mac = self.edit_mac();
+        let is_dark = Theme::of(cx).is_dark;
         check_notifications_for(
             &self.config,
             &self.snapshots,
@@ -2099,17 +2207,20 @@ impl DsMasterView {
             &mut self.known_sessions,
             &mut self.low_battery_notified,
             self.tray.as_ref(),
+            is_dark,
         );
     }
 
     fn set_status_notice(&mut self, msg: impl Into<String>, ttl: Option<Duration>) {
         self.status_notice = Some(msg.into());
         self.status_notice_expires_at = ttl.map(|d| Instant::now() + d);
+        self.status_notice_is_error = ttl == Some(NOTICE_ERROR_TTL);
     }
 
     fn clear_status_notice(&mut self) {
         self.status_notice = None;
         self.status_notice_expires_at = None;
+        self.status_notice_is_error = false;
     }
 
     fn expire_status_notice(&mut self) -> bool {
@@ -2623,138 +2734,6 @@ impl DsMasterView {
         })
     }
 
-    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.page == ActivePage::Settings || self.update_banner_dismissed {
-            return None;
-        }
-        let release = self.available_update.as_ref()?;
-        let ver = release.version.clone();
-        let release_url = release.release_url.clone();
-        let active_phase = self.update_install_label();
-
-        let action_btn = if let Some(label) = active_phase {
-            div()
-                .h(px(32.0))
-                .px_3()
-                .rounded(px(8.0))
-                .bg(color(SURFACE_ALT))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(ACCENT))
-                .whitespace_nowrap()
-                .child(label)
-                .into_any_element()
-        } else {
-            div()
-                .id("upd-banner-install")
-                .h(px(32.0))
-                .px_3()
-                .rounded(px(8.0))
-                .bg(color(ACCENT_SOLID))
-                .border_1()
-                .border_color(color(ACCENT_SOLID))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(ACCENT_FG))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(|s| {
-                    s.bg(color(ACCENT_SOLID_HOVER))
-                        .border_color(color(ACCENT_SOLID_HOVER))
-                })
-                .child("Update & restart")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_update_install(cx);
-                }))
-                .into_any_element()
-        };
-
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                subtle_button("upd-banner-notes", "Release notes").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Err(err) = open_release_url(&release_url) {
-                            this.set_status_notice(err, Some(NOTICE_ERROR_TTL));
-                            cx.notify();
-                        }
-                    },
-                )),
-            )
-            .child(action_btn);
-
-        if active_phase.is_none() {
-            actions = actions.child(
-                subtle_button("upd-banner-later", "Later").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.update_banner_dismissed = true;
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-
-        Some(
-            div()
-                .px_4()
-                .py_3()
-                .rounded(px(10.0))
-                .bg(color(SURFACE))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(color(ACCENT))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT))
-                                        .child(format!("DSMaster v{ver} is available")),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(TEXT_MUTED))
-                                        .child(format!(
-                                            "Installed: v{CURRENT_VERSION} · Verified via GitHub Releases SHA-256"
-                                        )),
-                                ),
-                        ),
-                )
-                .child(actions),
-        )
-    }
-
     fn selected_snapshot(&self) -> Option<&TelemetrySnapshot> {
         self.snapshots.get(self.selected_idx)
     }
@@ -2818,200 +2797,15 @@ impl DsMasterView {
         None
     }
 
-    /// First-run prompt (Linux) to install the device permission rules, without which the
-    /// controller cannot be hidden, its touchpad keeps moving the cursor and virtual
-    /// controllers may be unavailable. Shown on the Quick settings page until set up or
-    /// dismissed; Settings keeps the same action.
-    fn render_setup_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let all_ready = self.vigem_available && self.hidhide_available && self.vds_available;
-        let installing = self.driver_install.as_ref().map(DriverInstallJob::phase);
-        if !cfg!(target_os = "linux")
-            || self.page != ActivePage::QuickSettings
-            || self.config.setup_prompt_dismissed
-            || (all_ready && installing.is_none())
-        {
-            return None;
+    fn set_theme_mode(&mut self, mode: ThemeMode, window: &Window, cx: &mut Context<Self>) {
+        if self.config.theme_mode == mode {
+            return;
         }
-
-        let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
-        if let Some(phase) = &installing {
-            actions = actions.child(
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .rounded(px(8.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT))
-                    .whitespace_nowrap()
-                    .child(match phase {
-                        DriverInstallPhase::RunningInstaller => "Waiting for your password…",
-                        _ => "Setting up…",
-                    }),
-            );
-        } else {
-            actions = actions
-                .child(
-                    div()
-                        .id("setup-banner-run")
-                        .h(px(32.0))
-                        .px_3()
-                        .rounded(px(8.0))
-                        .bg(color(ACCENT_SOLID))
-                        .border_1()
-                        .border_color(color(ACCENT_SOLID))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(ACCENT_FG))
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(color(ACCENT_SOLID_HOVER))
-                                .border_color(color(ACCENT_SOLID_HOVER))
-                        })
-                        .child("Set up (asks for your password)")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.setup_banner_note = None;
-                            this.start_driver_install(DriverKind::VigemBus, cx);
-                        })),
-                )
-                .child(
-                    subtle_button("setup-banner-later", "Not now").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.config.setup_prompt_dismissed = true;
-                            this.commit_config(cx);
-                        },
-                    )),
-                );
-        }
-
-        let (dot, detail) = match &self.setup_banner_note {
-            Some(note) if installing.is_none() => (WARN, note.clone()),
-            _ => (
-                ACCENT,
-                "Let DSMaster manage your controller: hide it from games while emulating, stop \
-                 the touchpad moving the mouse, and create virtual controllers."
-                    .to_owned(),
-            ),
-        };
-
-        Some(Self::banner_frame(
-            dot,
-            "Finish setting up controller access",
-            detail,
-            actions,
-        ))
-    }
-
-    /// First-run offer to bring over the user's DSX profiles. Answering either way saves the
-    /// config, so it is only asked once.
-    fn render_dsx_import_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.dsx_import_offer.as_ref()?;
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id("dsx-import-yes")
-                    .h(px(32.0))
-                    .px_3()
-                    .rounded(px(8.0))
-                    .bg(color(ACCENT_SOLID))
-                    .border_1()
-                    .border_color(color(ACCENT_SOLID))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT_FG))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(color(ACCENT_SOLID_HOVER))
-                            .border_color(color(ACCENT_SOLID_HOVER))
-                    })
-                    .child("Import")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dsx_import_offer = None;
-                        this.import_profiles_from_dsx(cx);
-                    })),
-            )
-            .child(
-                subtle_button("dsx-import-no", "Not now").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.dsx_import_offer = None;
-                        this.commit_config(cx);
-                    },
-                )),
-            );
-        Some(Self::banner_frame(
-            ACCENT,
-            "Import your DSX profiles?",
-            "DSX is installed. Bring its profiles, lighting, triggers and game links into \
-             DSMaster."
-                .to_owned(),
-            actions,
-        ))
-    }
-
-    fn banner_frame(dot: u32, title: &'static str, detail: String, actions: Div) -> Div {
-        div()
-            .px_4()
-            .py_3()
-            .rounded(px(10.0))
-            .bg(color(SURFACE))
-            .border_1()
-            .border_color(color(BORDER_STRONG))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(color(dot))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(if dot == WARN { WARN } else { TEXT_MUTED }))
-                                    .child(detail),
-                            ),
-                    ),
-            )
-            .child(actions)
+        self.config.theme_mode = mode;
+        let next = Theme::resolve(mode, window.appearance());
+        cx.set_global(next);
+        self.commit_config(cx);
+        cx.refresh_windows();
     }
 
     fn sync_picker_hsv(&mut self) {
@@ -3216,6 +3010,16 @@ impl DsMasterView {
         cx.notify();
     }
 
+    pub(crate) fn reset_slider_to_default(&mut self, slider: ActiveSlider, cx: &mut Context<Self>) {
+        let Some(default_ratio) = slider.default_ratio() else {
+            return;
+        };
+        self.active_slider = None;
+        self.apply_slider_live(slider, default_ratio, cx);
+        self.commit_config(cx);
+        self.set_status_notice("Reset to default", Some(NOTICE_TTL));
+    }
+
     fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
         let finished_slider = self.active_slider.take().map(|(s, _, _)| s);
         let had_sv = self.active_sv_pad.take().is_some();
@@ -3266,126 +3070,15 @@ impl DsMasterView {
         self.commit_config(cx);
     }
 
-    fn render_slider_row(
-        &self,
-        title: &'static str,
-        value_label: String,
-        ratio: f32,
-        fill_color: u32,
-        slider: ActiveSlider,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        self.render_slider_row_range(title, value_label, ratio, "0%", "35%", fill_color, slider, cx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_slider_row_range(
-        &self,
-        title: &'static str,
-        value_label: String,
-        ratio: f32,
-        min_label: &'static str,
-        max_label: &'static str,
-        fill_color: u32,
-        slider: ActiveSlider,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut col = div().flex().flex_col().gap_1();
-        if !title.is_empty() {
-            col = col.child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(color(TEXT_SECONDARY))
-                    .child(title),
-            );
-        }
-        col.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap_1()
-                            .child(
-                                slider_bar(
-                                    ratio,
-                                    fill_color,
-                                    slider.slot(),
-                                    Rc::clone(&self.slider_bounds),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        this.start_slider_drag(slider, ev.position.x, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_1()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child(min_label)
-                                    .child(max_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(56.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
-                            .bg(color(WELL_BG))
-                            .border_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(color(TEXT))
-                            .flex_shrink_0()
-                            .child(value_label),
-                    ),
-            )
-    }
-
-    /// Custom frameless dark Windows 11 titlebar (`#101214`, 40px tall, zero status dots).
-    /// Windows uses native caption hit-testing; Linux with client-side decorations handles
-    /// move / maximize / window menu / buttons itself and hides the buttons under SSD.
+    /// Minimal 40px Spectrum titlebar (app title + native/CSD window buttons).
+    /// Transient notices render in the bottom-right floating Spectrum toast instead.
     fn render_titlebar(&self, frame: WindowFrame, window: &Window, cx: &mut Context<Self>) -> Div {
-        let low_batt_msg = self.selected_snapshot().and_then(|s| {
-            if !self.handles.is_empty()
-                && is_low_battery_alert(&self.config.settings_for(self.edit_mac()), s.battery_percent, s.battery_status)
-            {
-                Some(format!("Low battery: {}%", s.battery_percent))
-            } else {
-                None
-            }
-        });
-        let notice = self
-            .engine_error
-            .as_ref()
-            .map(|e| (e.clone(), DANGER, DANGER_SURFACE, DANGER_BORDER))
-            .or_else(|| {
-                self.status_notice
-                    .as_ref()
-                    .map(|n| (n.clone(), WARN, WARN_SURFACE, WARN_BORDER))
-            })
-            .or_else(|| low_batt_msg.map(|m| (m, WARN, WARN_SURFACE, WARN_BORDER)));
+        let theme = Theme::of(cx);
 
         let title = div()
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(color(TEXT))
+            .text_color(color(theme.text_primary))
             .child("DSMaster");
         let radius = frame.inner_radius();
 
@@ -3436,38 +3129,19 @@ impl DsMasterView {
                 });
         }
 
-        let mut bar = div()
+        let bar = div()
             .w_full()
             .h(px(40.0))
             .flex_shrink_0()
-            .bg(color(RAIL_BG))
+            .bg(color(theme.bg_panel))
             .border_b_1()
-            .border_color(color(BORDER))
+            .border_color(color(theme.border_divider))
             .when(frame.round_top_left(), |d| d.rounded_tl(radius))
             .when(frame.round_top_right(), |d| d.rounded_tr(radius))
             .flex()
             .items_center()
             .justify_between()
             .child(drag_area);
-
-        if let Some((msg, col, bg_col, border_col)) = notice {
-            bar = bar.child(
-                div()
-                    .px_3()
-                    .h(px(28.0))
-                    .mr_3()
-                    .rounded(px(6.0))
-                    .bg(color(bg_col))
-                    .border_1()
-                    .border_color(color(border_col))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(color(col))
-                    .whitespace_nowrap()
-                    .child(msg),
-            );
-        }
 
         if !frame.show_window_controls() {
             return bar;
@@ -3485,11 +3159,13 @@ impl DsMasterView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(color(hover_bg)))
         };
-        let mut min_btn = button("win-min", SURFACE_ALT).child(win_min_icon(TEXT_SECONDARY));
-        let mut max_btn = button("win-max", SURFACE_ALT).child(win_max_icon(TEXT_SECONDARY));
-        let mut close_btn = button("win-close", CLOSE_HOVER)
+        let mut min_btn =
+            button("win-min", theme.bg_control_hover).child(win_min_icon(theme.text_secondary));
+        let mut max_btn =
+            button("win-max", theme.bg_control_hover).child(win_max_icon(theme.text_secondary));
+        let mut close_btn = button("win-close", theme.close_hover)
             .when(frame.round_top_right(), |d| d.rounded_tr(radius))
-            .child(win_close_icon(TEXT_SECONDARY));
+            .child(win_close_icon(theme.text_secondary));
         let (show_min, show_max) = if window_chrome::NATIVE_CAPTION_HIT_TEST {
             min_btn = min_btn.window_control_area(WindowControlArea::Min);
             max_btn = max_btn.window_control_area(WindowControlArea::Max);
@@ -3534,314 +3210,6 @@ impl DsMasterView {
         bar.child(buttons.child(close_btn))
     }
 
-    /// Top profile & emulation bar (flat surface, quiet segmented tray, single primary CTA)
-    fn close_topbar_profiles(&mut self, cx: &mut Context<Self>) {
-        if self.topbar_profiles_open {
-            self.topbar_profiles_open = false;
-            self.topbar_profiles_closed_at = Some(Instant::now());
-            cx.notify();
-        }
-    }
-
-    /// The top bar's profile menu: every profile (checked: the selected controller's), then
-    /// a way to the Profiles page.
-    fn render_topbar_profile_menu(&self, current: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: (&'static str, usize)| {
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .h(px(32.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .rounded(px(6.0))
-                .text_size(px(13.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
-        };
-        let mut list = div()
-            .id("topbar-profile-list")
-            .flex()
-            .flex_col()
-            .max_h(px(260.0))
-            .overflow_y_scroll();
-        for (i, p) in self.config.profiles.iter().enumerate() {
-            let selected = p.name == current;
-            let pick = p.name.clone();
-            list = list.child(
-                item(("topbar-profile-item", i))
-                    .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_controller_profile(this.edit_mac(), Some(pick.clone()));
-                        this.close_topbar_profiles(cx);
-                        this.commit_config(cx);
-                    }))
-                    .child(div().whitespace_nowrap().child(p.name.clone()))
-                    .when(selected, |d| d.child(check_icon(14.0, ACCENT))),
-            );
-        }
-        deferred(
-            div()
-                .occlude()
-                .absolute()
-                .left_0()
-                .min_w(px(220.0))
-                .p_1()
-                .rounded(px(8.0))
-                .bg(color(RAIL_BG))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .shadow(overlay_shadow())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_topbar_profiles(cx)))
-                .child(list)
-                .child(div().h(px(1.0)).my_1().bg(color(BORDER)))
-                .child(
-                    item(("topbar-profile-manage", 0))
-                        .text_color(color(TEXT_SECONDARY))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::Profiles;
-                            this.close_topbar_profiles(cx);
-                        }))
-                        .child("Manage profiles"),
-                )
-                .with_animation(
-                    "topbar-profile-menu-in",
-                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).top(px(42.0 - 6.0 * (1.0 - t))),
-                ),
-        )
-        .with_priority(1)
-    }
-
-    fn render_top_profile_bar(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let shown = self.config.profile_name_for(self.edit_mac()).to_owned();
-        let pinned = self.config.pinned_profile(self.edit_mac()).is_some();
-        let active_named = self.config.profiles.iter().find(|p| p.name == shown);
-        let games = active_named.map(|p| p.games.as_slice()).unwrap_or_default();
-        let cloak_on = self
-            .engine
-            .as_ref()
-            .map(Engine::is_cloak_enabled)
-            .unwrap_or(self.config.cloak_physical);
-
-        let mut left_group = div().flex().items_center().gap_3().min_w(px(0.0));
-
-        let subtitle_text = if pinned {
-            "This controller only".to_owned()
-        } else if let [first, rest @ ..] = games {
-            if rest.is_empty() {
-                format!("Auto: {first}")
-            } else {
-                format!("Auto: {first} +{}", rest.len())
-            }
-        } else if self.config.profiles.len() == 1 {
-            "1 profile".to_owned()
-        } else {
-            format!("{} profiles", self.config.profiles.len())
-        };
-        let prof_sub = div()
-            .text_xs()
-            .text_color(color(TEXT_MUTED))
-            .whitespace_nowrap()
-            .child(subtitle_text);
-
-        let prof_trigger = div()
-            .id("topbar-profile-btn")
-            .flex()
-            .items_center()
-            .gap_3()
-            .pr_2()
-            .rounded(px(8.0))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                let just_closed = this
-                    .topbar_profiles_closed_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
-                if !this.topbar_profiles_open && !just_closed {
-                    this.topbar_profiles_open = true;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .size(px(36.0))
-                    .rounded(px(8.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(gamepad_icon(16.0, TEXT_SECONDARY)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .whitespace_nowrap()
-                            .child(shown.clone()),
-                    )
-                    .child(prof_sub),
-            )
-            .child(chevron_down_icon(14.0, TEXT_MUTED));
-
-        left_group = left_group.child(
-            div()
-                .relative()
-                .child(prof_trigger)
-                .children(self.topbar_profiles_open.then(|| self.render_topbar_profile_menu(&shown, cx))),
-        );
-
-        // Center quiet segmented Emulation Mode switcher (nested 8px tray / 4px pad / 6px segment)
-        let emu_group = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded(px(8.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(BORDER))
-            .child(
-                segmented_button(
-                    "top-emu-none",
-                    "Passthrough",
-                    profile.emulation == EmulationMode::None,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_emulation_mode(EmulationMode::None, cx);
-                })),
-            )
-            .child(
-                segmented_button(
-                    "top-emu-x360",
-                    "Xbox 360",
-                    profile.emulation == EmulationMode::Xbox360,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_emulation_mode(EmulationMode::Xbox360, cx);
-                })),
-            )
-            .child(
-                segmented_button(
-                    "top-emu-ds4",
-                    "DualShock 4",
-                    profile.emulation == EmulationMode::DualShock4,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_emulation_mode(EmulationMode::DualShock4, cx);
-                })),
-            )
-            .child(
-                segmented_button(
-                    "top-emu-ds5",
-                    "DualSense",
-                    profile.emulation == EmulationMode::DualSense,
-                )
-                .tooltip(text_tooltip(if self.vds_available {
-                    platform_text::VDS_TOOLTIP_READY
-                } else {
-                    platform_text::VDS_TOOLTIP_MISSING
-                }))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_emulation_mode(EmulationMode::DualSense, cx);
-                })),
-            );
-
-        // Right Cloak switch (compact recessed switch matching the rest of the UI)
-        let cloak_ctrl = div()
-            .h(px(36.0))
-            .px_3()
-            .rounded(px(8.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(BORDER))
-            .flex()
-            .items_center()
-            .gap_3()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(if cloak_on { TEXT } else { TEXT_SECONDARY }))
-                    .whitespace_nowrap()
-                    .child("Cloak"),
-            )
-            .child(
-                toggle_switch("top-cloak-sw", cloak_on)
-                    .tooltip(text_tooltip(if cloak_on {
-                        platform_text::CLOAK_TOOLTIP_ON
-                    } else {
-                        platform_text::CLOAK_TOOLTIP_OFF
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_cloak(cx);
-                    })),
-            );
-
-        div()
-            .w_full()
-            .px_4()
-            .py_3()
-            .rounded(px(12.0))
-            .bg(color(SURFACE))
-            .border_1()
-            .border_color(color(BORDER))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(left_group)
-            .child(emu_group)
-            .child(cloak_ctrl)
-    }
-
-    fn render_raw_output_toggle(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded(px(8.0))
-                    .bg(color(WELL_BG))
-                    .border_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        segmented_button("stage-out", "Processed", !self.show_raw_sticks).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_raw_sticks = false;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        segmented_button("stage-raw", "Raw input", self.show_raw_sticks).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_raw_sticks = true;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
-    }
-
-    /// Open Centerpiece Interactive Two-Tone DualSense Stage floating directly on `#171A1C`
-    /// `page` picks the highlight zone (it is the outgoing page while morphing into the 3D
     /// stage); `stage_h` is the drawing height (animated during page transitions).
     fn render_controller_stage(
         &self,
@@ -3849,6 +3217,7 @@ impl DsMasterView {
         stage_h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        let theme = Theme::of(cx);
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
         let connected = !self.handles.is_empty();
@@ -3865,14 +3234,14 @@ impl DsMasterView {
         };
 
         let hl_trig = page == ActivePage::Triggers;
-        let gauge_lbl_col = if hl_trig { ACCENT } else { TEXT_MUTED };
+        let gauge_lbl_col = if hl_trig { theme.accent_default } else { theme.text_muted };
 
         let stage_interactive = div()
             .relative()
             .w(px(stage_w))
             .h(px(stage_h))
             .flex_shrink_0()
-            .child(virtual_dualsense(state, stage_h))
+            .child(virtual_dualsense(state, stage_h, theme))
             .child(
                 div()
                     .absolute()
@@ -3902,7 +3271,7 @@ impl DsMasterView {
                     .h(relative(0.145))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Triggers & haptics"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Triggers;
@@ -3919,7 +3288,7 @@ impl DsMasterView {
                     .h(relative(0.145))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Triggers & haptics"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Triggers;
@@ -3936,7 +3305,7 @@ impl DsMasterView {
                     .h(relative(0.290))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Lighting & LEDs"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Lighting;
@@ -3953,7 +3322,7 @@ impl DsMasterView {
                     .h(relative(0.195))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Sticks & curves"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Sticks;
@@ -3970,7 +3339,7 @@ impl DsMasterView {
                     .h(relative(0.210))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Motion & remap"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::MotionRemap;
@@ -3987,7 +3356,7 @@ impl DsMasterView {
                     .h(relative(0.265))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
+                    .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
                     .tooltip(text_tooltip("Motion & remap"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::MotionRemap;
@@ -4018,13 +3387,13 @@ impl DsMasterView {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(color(TEXT_MUTED))
+                        .text_color(color(theme.text_muted))
                         .child("Select a zone to configure"),
                 )
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(color(TEXT_SECONDARY))
+                        .text_color(color(theme.text_secondary))
                         .child(format!(
                             "LS {},{} · RS {},{} · L2 {l2_pct}% · R2 {r2_pct}%",
                             ls[0], ls[1], rs[0], rs[1]
@@ -4038,7 +3407,7 @@ impl DsMasterView {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(color(TEXT_MUTED))
+                        .text_color(color(theme.text_muted))
                         .child("Connect a DualSense over USB or Bluetooth"),
                 )
         };
@@ -4061,6 +3430,7 @@ impl DsMasterView {
         flat_page: ActivePage,
         cx: &mut Context<Self>,
     ) -> Div {
+        let theme = Theme::of(cx);
         let flat = frame.flat.filter(|l| l.opacity > 0.001).map(|l| {
             div()
                 .absolute()
@@ -4082,7 +3452,7 @@ impl DsMasterView {
                     !self.handles.is_empty(),
                     self.show_raw_sticks,
                     l,
-                ))
+                 theme))
         });
         // The incoming layer paints (and takes clicks) on top.
         let (below, above) = if frame.orbit_on_top {
@@ -4100,5118 +3470,6 @@ impl DsMasterView {
             .children(above)
     }
 
-    /// Page 1: Quick settings (Centerpiece DualSense + Asymmetric 3-card deck)
-    fn render_quick_settings(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied();
-        let s = snap.unwrap_or_default();
-        let connected = snap.is_some();
-
-        // Card 1: Adaptive triggers
-        let trigger_dd_tile = |id: &'static str,
-                               side: TriggerDropdown,
-                               tag: &'static str,
-                               preset: TriggerPreset,
-                               cx: &mut Context<Self>| {
-            let slot = match side {
-                TriggerDropdown::Left => 0,
-                TriggerDropdown::Right => 1,
-            };
-            let is_open = self.open_trigger_dropdown == Some(side);
-            let bounds_store = Rc::clone(&self.trigger_dropdown_bounds);
-            div()
-                .id(id)
-                .relative()
-                .flex_1()
-                .min_w(px(0.0))
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(color(WELL_BG))
-                .border_1()
-                .border_color(color(if is_open { ACCENT } else { BORDER }))
-                .cursor_pointer()
-                .hover(move |st| {
-                    st.bg(color(SURFACE_ALT))
-                        .border_color(color(if is_open { ACCENT } else { BORDER_STRONG }))
-                })
-                .tooltip(text_tooltip(trigger_preset_desc(preset)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_trigger_dropdown = if this.open_trigger_dropdown == Some(side) {
-                        None
-                    } else {
-                        Some(side)
-                    };
-                    cx.notify();
-                }))
-                .child(
-                    div().absolute().inset_0().child(
-                        canvas(
-                            move |bounds, _, _| {
-                                bounds_store.borrow_mut()[slot] = bounds;
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(TEXT_MUTED))
-                                        .child(tag),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(TEXT_MUTED))
-                                        .child(if is_open { "▴" } else { "▾" }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(if profile.override_triggers {
-                                    TEXT
-                                } else {
-                                    TEXT_SECONDARY
-                                }))
-                                .whitespace_nowrap()
-                                .child(preset.label()),
-                        ),
-                )
-        };
-
-        let trigger_dd_row = div()
-            .w_full()
-            .flex()
-            .gap_2()
-            .child(trigger_dd_tile(
-                "qs-l2-dd",
-                TriggerDropdown::Left,
-                "L2",
-                profile.left_trigger_preset,
-                cx,
-            ))
-            .child(trigger_dd_tile(
-                "qs-r2-dd",
-                TriggerDropdown::Right,
-                "R2",
-                profile.right_trigger_preset,
-                cx,
-            ));
-
-        let trig_dz_pct = (profile.triggers.deadzone as f32 * 100.0 / 255.0).round() as u32;
-        let trig_dz_slider = slider_bar(
-            (trig_dz_pct as f32 / MAX_TRIGGER_DZ_PCT).clamp(0.0, 1.0),
-            ACCENT,
-            ActiveSlider::Trigger.slot(),
-            Rc::clone(&self.slider_bounds),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                this.start_slider_drag(ActiveSlider::Trigger, ev.position.x, cx);
-            }),
-        );
-
-        let hair_on = profile.triggers.hair_trigger < 255;
-        let hair_label = if hair_on {
-            format!(
-                "{}%",
-                (profile.triggers.hair_trigger as f32 * 100.0 / 255.0).round() as u32
-            )
-        } else {
-            "Full".to_owned()
-        };
-
-        let triggers_card = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(312.0))
-            .gap_3()
-            .p_4()
-            .bg(color(SURFACE))
-            .border_1()
-            .border_color(color(BORDER))
-            .rounded(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .min_h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Adaptive triggers"),
-                            )
-                            .child(override_toggle_with_label(
-                                profile.override_triggers,
-                                toggle_switch("qs-trig-override", profile.override_triggers)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let st = this.config.settings_mut_for(this.edit_mac());
-                                        st.override_triggers = !st.override_triggers;
-                                        this.commit_config(cx);
-                                    })),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_MUTED))
-                                    .child(if profile.override_triggers {
-                                        "Independent motorized resistance on L2 and R2"
-                                    } else {
-                                        "Motors use native controller behavior"
-                                    }),
-                            )
-                            .child(trigger_dd_row),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child("Trigger deadzone"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_MUTED))
-                                            .child(format!("{trig_dz_pct}%")),
-                                    ),
-                            )
-                            .child(div().w_full().flex().items_center().child(trig_dz_slider)),
-                    )
-                    .child(
-                        div()
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child("Hair trigger"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_MUTED))
-                                            .child(hair_label),
-                                    ),
-                            )
-                            .child(toggle_switch("qs-hair-trig-sw", hair_on).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let st = this.config.settings_mut_for(this.edit_mac());
-                                    let next = if st.triggers.hair_trigger < 255 {
-                                        255
-                                    } else {
-                                        64
-                                    };
-                                    st.triggers.hair_trigger = next;
-                                    if !st.link_triggers {
-                                        st.right_trigger_tuning.hair_trigger = next;
-                                    }
-                                    this.commit_config(cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(meter_row_with_width("L2 pull", 56.0, s.l2_analog, ACCENT))
-                    .child(meter_row_with_width("R2 pull", 56.0, s.r2_analog, ACCENT)),
-            );
-
-        // Card 2: Lightbar & controls
-        let custom_color_active =
-            profile.override_lightbar && profile.lightbar_mode.uses_custom_color();
-        let mut swatch_chips = div().w_full().flex().items_center().gap_2();
-        for (name, rgb_val) in RGB_SWATCHES {
-            let active = custom_color_active && profile.lightbar_rgb == rgb_val;
-            let hex = rgb_to_u32(rgb_val);
-            swatch_chips = swatch_chips.child(
-                div()
-                    .id(SharedString::from(format!("qs-rgb-{name}")))
-                    .flex_1()
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .bg(color(if hex == 0 { WELL_BG } else { hex }))
-                    .border_2()
-                    .border_color(color(if active { TEXT } else { BORDER_STRONG }))
-                    .cursor_pointer()
-                    .hover(|st| st.border_color(color(TEXT)))
-                    .tooltip(text_tooltip(format!("Lightbar: {name}")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let st = this.config.settings_mut_for(this.edit_mac());
-                        st.set_custom_lightbar_rgb(rgb_val);
-                        this.sync_picker_hsv();
-                        this.commit_config(cx);
-                    })),
-            );
-        }
-
-        let active_lb_rgb = if !profile.override_lightbar {
-            s.active_lightbar_rgb.unwrap_or([0, 112, 255])
-        } else if custom_color_active {
-            profile.lightbar_rgb
-        } else {
-            s.active_lightbar_rgb.unwrap_or(profile.lightbar_rgb)
-        };
-        let active_lb_hex = rgb_to_u32(active_lb_rgb);
-        let active_lb_label = if !profile.override_lightbar {
-            "Native".to_owned()
-        } else if !custom_color_active {
-            profile.lightbar_mode.label().to_owned()
-        } else if active_lb_hex == 0 {
-            "Off".to_owned()
-        } else {
-            format!(
-                "#{:02X}{:02X}{:02X}",
-                active_lb_rgb[0], active_lb_rgb[1], active_lb_rgb[2]
-            )
-        };
-        let lb_label_is_hex = custom_color_active && active_lb_hex != 0;
-        let lb_hex_el = div()
-            .text_xs()
-            .text_color(color(if lb_label_is_hex {
-                TEXT_SECONDARY
-            } else {
-                TEXT_MUTED
-            }))
-            .child(active_lb_label);
-
-        let qs_hue_bar = hue_slider_bar(
-            self.picker_hsv.0,
-            ActiveSlider::HueBar.slot(),
-            Rc::clone(&self.slider_bounds),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                this.start_slider_drag(ActiveSlider::HueBar, ev.position.x, cx);
-            }),
-        );
-
-        let mut mode_buttons = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2();
-        for mode in LightbarMode::ALL {
-            let active = profile.override_lightbar && profile.lightbar_mode == mode;
-            mode_buttons = mode_buttons.child(
-                pill_button(
-                    SharedString::from(format!("qs-lb-mode-{}", mode.label())),
-                    mode.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let st = this.config.settings_mut_for(this.edit_mac());
-                    st.override_lightbar = true;
-                    st.lightbar_mode = mode;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-        let mode_row = div()
-            .w_full()
-            .flex()
-            .items_start()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(36.0))
-                    .h(px(32.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_MUTED))
-                    .child("Mode"),
-            )
-            .child(mode_buttons);
-
-        let gyro_on = profile.gyro_mode != GyroAimMode::Off;
-        let lighting_card = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(312.0))
-            .gap_3()
-            .p_4()
-            .bg(color(SURFACE))
-            .border_1()
-            .border_color(color(BORDER))
-            .rounded(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .min_h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Lightbar & controls"),
-                            )
-                            .child(override_toggle_with_label(
-                                profile.override_lightbar,
-                                toggle_switch("qs-lb-override", profile.override_lightbar)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let st = this.config.settings_mut_for(this.edit_mac());
-                                        st.override_lightbar = !st.override_lightbar;
-                                        this.commit_config(cx);
-                                    })),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .text_color(color(TEXT_MUTED))
-                                                            .child("Color"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .size(px(12.0))
-                                                            .rounded(px(3.0))
-                                                            .bg(color(if active_lb_hex == 0 {
-                                                                WELL_BG
-                                                            } else {
-                                                                active_lb_hex
-                                                            }))
-                                                            .border_1()
-                                                            .border_color(color(BORDER_STRONG)),
-                                                    )
-                                                    .child(lb_hex_el),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("qs-open-color-picker")
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(color(WELL_BG))
-                                                    .border_1()
-                                                    .border_color(color(BORDER))
-                                                    .text_xs()
-                                                    .text_color(color(TEXT_SECONDARY))
-                                                    .cursor_pointer()
-                                                    .hover(|st| {
-                                                        st.bg(color(SURFACE_ALT))
-                                                            .border_color(color(BORDER_STRONG))
-                                                            .text_color(color(TEXT))
-                                                    })
-                                                    .tooltip(text_tooltip(
-                                                        "Open full 2D color & RGB picker",
-                                                    ))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.page = ActivePage::Lighting;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Custom"),
-                                            ),
-                                    )
-                                    .child(swatch_chips)
-                                    .child(qs_hue_bar),
-                            )
-                            .child(mode_row),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        div()
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Touchpad mouse"),
-                            )
-                            .child(
-                                toggle_switch("qs-tpmouse", profile.touchpad_mouse).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let st = this.config.settings_mut_for(this.edit_mac());
-                                        st.touchpad_mouse = !st.touchpad_mouse;
-                                        this.commit_config(cx);
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Gyro aim"),
-                            )
-                            .child(
-                                toggle_switch("qs-gyro-sw", gyro_on).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let st = this.config.settings_mut_for(this.edit_mac());
-                                        st.gyro_mode = if st.gyro_mode == GyroAimMode::Off {
-                                            GyroAimMode::HoldL2
-                                        } else {
-                                            GyroAimMode::Off
-                                        };
-                                        this.commit_config(cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            );
-
-        // Card 3: Controller status
-        let scan_label = if connected {
-            format!("{:.0} Hz", s.polling_hz)
-        } else {
-            "Idle".to_owned()
-        };
-        let interval_label = if connected && s.polling_hz > 0.5 {
-            format!("{:.1} ms interval", 1000.0 / s.polling_hz)
-        } else if connected {
-            "Measuring…".to_owned()
-        } else {
-            "Waiting for HID".to_owned()
-        };
-        let scan_val_el = div()
-            .text_size(px(24.0))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(color(if connected { ACCENT } else { TEXT_MUTED }))
-            .child(scan_label);
-
-        let interval_el = div()
-            .text_size(px(13.0))
-            .text_color(color(if connected {
-                TEXT_SECONDARY
-            } else {
-                TEXT_MUTED
-            }))
-            .child(interval_label);
-
-        let active_emu = if connected {
-            s.emulation
-        } else {
-            profile.emulation
-        };
-        let emu_str = match active_emu {
-            EmulationMode::None => "Passthrough",
-            EmulationMode::Xbox360 => "Xbox 360",
-            EmulationMode::DualShock4 => "DualShock 4",
-            EmulationMode::DualSense => "DualSense",
-        };
-        let cloak_on = self
-            .engine
-            .as_ref()
-            .map(Engine::is_cloak_enabled)
-            .unwrap_or(self.config.cloak_physical);
-        let audio_str = if !connected {
-            "—"
-        } else if s.bt_audio_streaming || s.bt_haptics_streaming {
-            "BT streaming"
-        } else if s.headphone_connected {
-            if s.mic_muted_hw {
-                "Jack · muted"
-            } else {
-                "Jack in"
-            }
-        } else if s.mic_muted_hw {
-            "Mic muted"
-        } else {
-            "Internal mic"
-        };
-        let session_str = if connected {
-            fmt_hms(s.connected_secs)
-        } else {
-            "—".to_owned()
-        };
-
-        let status_tile = |label: &'static str, value: String, value_col: u32| {
-            let val_el = div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(value_col))
-                .whitespace_nowrap()
-                .child(value);
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(color(WELL_BG))
-                .border_1()
-                .border_color(color(BORDER))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(color(TEXT_MUTED))
-                        .child(label),
-                )
-                .child(val_el)
-        };
-
-        let (batt_pct, batt_label, batt_col) = if let Some(sn) = snap {
-            let pct = sn.battery_percent.min(100);
-            let label = match sn.battery_status {
-                BatteryStatus::Charging => format!("{pct}% · Charging"),
-                BatteryStatus::Full => "100% · Full".to_owned(),
-                _ => format!("{pct}%"),
-            };
-            let col = if matches!(sn.battery_status, BatteryStatus::Charging | BatteryStatus::Full)
-                || pct > 25
-            {
-                SUCCESS
-            } else if pct > 10 {
-                WARN
-            } else {
-                DANGER
-            };
-            (pct, label, col)
-        } else {
-            (0, "—".to_owned(), TEXT_MUTED)
-        };
-
-        let batt_val_el = div()
-            .text_size(px(13.0))
-            .text_color(color(if connected {
-                TEXT_SECONDARY
-            } else {
-                TEXT_MUTED
-            }))
-            .child(batt_label);
-
-        let telemetry_card = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(312.0))
-            .gap_3()
-            .p_4()
-            .bg(color(SURFACE))
-            .border_1()
-            .border_color(color(BORDER))
-            .rounded(px(12.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Controller status"),
-                            )
-                            .child(
-                                div()
-                                    .id("qs-open-devinfo")
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(color(WELL_BG))
-                                    .border_1()
-                                    .border_color(color(BORDER))
-                                    .text_xs()
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .cursor_pointer()
-                                    .hover(|st| {
-                                        st.bg(color(SURFACE_ALT))
-                                            .border_color(color(BORDER_STRONG))
-                                            .text_color(color(TEXT))
-                                    })
-                                    .tooltip(text_tooltip(
-                                        "Open hardware diagnostics & firmware info",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = ActivePage::DeviceInfo;
-                                        cx.notify();
-                                    }))
-                                    .child("Details"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child("Battery"),
-                                    )
-                                    .child(batt_val_el),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(color(WELL_BG))
-                                    .border_1()
-                                    .border_color(color(BORDER))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(batt_pct as f32 / 100.0))
-                                            .rounded_full()
-                                            .bg(color(batt_col)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Polling rate"),
-                                    )
-                                    .child(scan_val_el),
-                            )
-                            .child(interval_el),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(status_tile(
-                                        "Emulation",
-                                        emu_str.to_owned(),
-                                        if connected { TEXT } else { TEXT_MUTED },
-                                    ))
-                                    .child(status_tile(
-                                        "Cloak",
-                                        if cloak_on {
-                                            "Protected".to_owned()
-                                        } else {
-                                            "Off".to_owned()
-                                        },
-                                        if cloak_on { SUCCESS } else { TEXT_MUTED },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(status_tile(
-                                        "Audio",
-                                        audio_str.to_owned(),
-                                        if connected { TEXT } else { TEXT_MUTED },
-                                    ))
-                                    .child(status_tile(
-                                        "Session",
-                                        session_str,
-                                        if connected { TEXT } else { TEXT_MUTED },
-                                    )),
-                            ),
-                    )
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(meter_row_with_width(
-                        "Motors",
-                        56.0,
-                        s.rumble_large.max(s.rumble_small),
-                        WARN,
-                    )),
-            );
-
-        let header_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(TEXT))
-                    .child("Overview"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(self.render_raw_output_toggle(cx))
-                    .child(
-                        subtle_button("qs-reset-overrides", "Reset overrides")
-                            .tooltip(text_tooltip(
-                                "Leave adaptive triggers and lightbar untouched",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let st = this.config.settings_mut_for(this.edit_mac());
-                                st.override_triggers = false;
-                                st.override_lightbar = false;
-                                this.commit_config(cx);
-                            })),
-                    ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(header_row)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(triggers_card)
-                    .child(lighting_card)
-                    .child(telemetry_card),
-            )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_stick_card(
-        &self,
-        title: &'static str,
-        prefix: &'static str,
-        tuning: StickTuning,
-        raw: [u8; 2],
-        out: [u8; 2],
-        connected: bool,
-        is_left: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let dz_slider = if is_left {
-            ActiveSlider::LeftInner
-        } else {
-            ActiveSlider::RightInner
-        };
-        let adz_slider = if is_left {
-            ActiveSlider::LeftAnti
-        } else {
-            ActiveSlider::RightAnti
-        };
-
-        let outer_slider = if is_left {
-            ActiveSlider::LeftOuter
-        } else {
-            ActiveSlider::RightOuter
-        };
-
-        let dz_row = self.render_slider_row(
-            "Radial deadzone",
-            format!("{}%", (tuning.deadzone * 100.0).round() as u32),
-            tuning.deadzone / MAX_STICK_DZ,
-            ACCENT,
-            dz_slider,
-            cx,
-        );
-
-        let outer_row = self.render_slider_row_range(
-            "Outer deadzone",
-            format!("{}%", (tuning.outer_deadzone * 100.0).round() as u32),
-            tuning.outer_deadzone / MAX_OUTER_DZ,
-            "0%",
-            "40%",
-            SUCCESS,
-            outer_slider,
-            cx,
-        );
-
-        let adz_row = self.render_slider_row(
-            "Anti-deadzone",
-            format!("{}%", (tuning.anti_deadzone * 100.0).round() as u32),
-            tuning.anti_deadzone / MAX_STICK_DZ,
-            ZONE_SECONDARY,
-            adz_slider,
-            cx,
-        );
-
-        let mut shape_pills = div().flex().flex_wrap().items_center().gap_2();
-        for shape in DeadzoneShape::ALL {
-            let active = tuning.shape == shape;
-            shape_pills = shape_pills.child(
-                pill_button(
-                    SharedString::from(format!("{prefix}-sh-{}", shape.label())),
-                    shape.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    if is_left {
-                        s.left_stick.shape = shape;
-                    } else {
-                        s.right_stick.shape = shape;
-                    }
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut curve_pills = div().flex().flex_wrap().items_center().gap_2();
-        for curve in ResponseCurve::ALL {
-            let active = tuning.curve == curve;
-            curve_pills = curve_pills.child(
-                pill_button(
-                    SharedString::from(format!("{prefix}-cv-{}", curve.label())),
-                    curve.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    if is_left {
-                        s.left_stick.curve = curve;
-                    } else {
-                        s.right_stick.curve = curve;
-                    }
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        section_card_with_action(
-            title,
-            subtle_button(SharedString::from(format!("{prefix}-reset")), "Reset").on_click(
-                cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    if is_left {
-                        s.left_stick = StickTuning::default();
-                    } else {
-                        s.right_stick = StickTuning::default();
-                    }
-                    this.commit_config(cx);
-                }),
-            ),
-        )
-        .flex_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_around()
-                .gap_4()
-                .py_1()
-                .child(deadzone_showcase(raw, out, tuning, connected))
-                .child(response_curve_chart(raw, tuning)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(dz_row)
-                .child(outer_row)
-                .child(adz_row)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("Deadzone shape"),
-                        )
-                        .child(shape_pills),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("Axis inversion"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    pill_button(
-                                        SharedString::from(format!("{prefix}-invx")),
-                                        "Invert X",
-                                        tuning.invert_x,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        if is_left {
-                                            s.left_stick.invert_x = !s.left_stick.invert_x;
-                                        } else {
-                                            s.right_stick.invert_x = !s.right_stick.invert_x;
-                                        }
-                                        this.commit_config(cx);
-                                    })),
-                                )
-                                .child(
-                                    pill_button(
-                                        SharedString::from(format!("{prefix}-invy")),
-                                        "Invert Y",
-                                        tuning.invert_y,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        if is_left {
-                                            s.left_stick.invert_y = !s.left_stick.invert_y;
-                                        } else {
-                                            s.right_stick.invert_y = !s.right_stick.invert_y;
-                                        }
-                                        this.commit_config(cx);
-                                    })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("Response curve"),
-                        )
-                        .child(curve_pills),
-                ),
-        )
-    }
-
-    /// Page 2: Sticks & curves
-    fn render_sticks_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-        let connected = !self.handles.is_empty();
-
-        let left_card = self.render_stick_card(
-            "Left thumbstick",
-            "ls",
-            profile.left_stick,
-            snap.raw_left_stick,
-            snap.left_stick,
-            connected,
-            true,
-            cx,
-        );
-        let right_card = self.render_stick_card(
-            "Right thumbstick",
-            "rs",
-            profile.right_stick,
-            snap.raw_right_stick,
-            snap.right_stick,
-            connected,
-            false,
-            cx,
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Sticks & response curves"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Blue: deadzone · Silver: anti-deadzone"),
-                            )
-                            .child(
-                                pill_button("st-swap-sticks", "Swap L/R sticks", profile.swap_sticks)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.swap_sticks = !s.swap_sticks;
-                                        this.commit_config(cx);
-                                    })),
-                            )
-                            .child(self.render_raw_output_toggle(cx)),
-                    ),
-            )
-            .child(div().flex().gap_4().child(left_card).child(right_card))
-    }
-
-    /// Page 3: Triggers & haptics
-    fn render_triggers_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let l2_preset_lbl = if profile.override_triggers {
-            profile.left_trigger_preset.label()
-        } else {
-            "Native"
-        };
-        let r2_preset_lbl = if profile.override_triggers {
-            profile.right_trigger_preset.label()
-        } else {
-            "Native"
-        };
-
-        let left_trig_tuning = profile.left_trigger_tuning();
-        let right_trig_tuning = profile.right_trigger_tuning();
-
-        let travel_card = section_card("Trigger travel & thresholds")
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_6()
-                .child(trigger_travel_gauge(
-                    "L2 trigger",
-                    snap.l2_analog,
-                    left_trig_tuning.deadzone,
-                    left_trig_tuning.hair_trigger,
-                    l2_preset_lbl,
-                    profile.override_triggers,
-                ))
-                .child(div().w(px(1.0)).h(px(56.0)).bg(color(BORDER)))
-                .child(trigger_travel_gauge(
-                    "R2 trigger",
-                    snap.r2_analog,
-                    right_trig_tuning.deadzone,
-                    right_trig_tuning.hair_trigger,
-                    r2_preset_lbl,
-                    profile.override_triggers,
-                )),
-        );
-
-        let mut l2_grid = div().w_full().flex().flex_col().gap_2();
-        for row_presets in TriggerPreset::ALL.chunks(5) {
-            let mut row = div().w_full().flex().gap_2();
-            for &preset in row_presets {
-                let active = profile.override_triggers && profile.left_trigger_preset == preset;
-                row = row.child(
-                    pill_button(
-                        SharedString::from(format!("tp-l2-{}", preset.label())),
-                        preset.label(),
-                        active,
-                    )
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .px_2()
-                    .tooltip(text_tooltip(trigger_preset_desc(preset)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = true;
-                        s.left_trigger_preset = preset;
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-            l2_grid = l2_grid.child(row);
-        }
-
-        let mut r2_grid = div().w_full().flex().flex_col().gap_2();
-        for row_presets in TriggerPreset::ALL.chunks(5) {
-            let mut row = div().w_full().flex().gap_2();
-            for &preset in row_presets {
-                let active = profile.override_triggers && profile.right_trigger_preset == preset;
-                row = row.child(
-                    pill_button(
-                        SharedString::from(format!("tp-r2-{}", preset.label())),
-                        preset.label(),
-                        active,
-                    )
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .px_2()
-                    .tooltip(text_tooltip(trigger_preset_desc(preset)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = true;
-                        s.right_trigger_preset = preset;
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-            r2_grid = r2_grid.child(row);
-        }
-
-        let l2_desc = if profile.override_triggers {
-            trigger_preset_desc(profile.left_trigger_preset)
-        } else {
-            "Using native L2 resistance"
-        };
-        let r2_desc = if profile.override_triggers {
-            trigger_preset_desc(profile.right_trigger_preset)
-        } else {
-            "Using native R2 resistance"
-        };
-
-        let mut adaptive_card = section_card_with_action(
-            "Adaptive trigger actuators",
-            override_toggle_with_label(
-                profile.override_triggers,
-                toggle_switch("tp-trig-override", profile.override_triggers).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = !s.override_triggers;
-                        this.commit_config(cx);
-                    },
-                )),
-            ),
-        )
-        .flex_1()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(color(TEXT_SECONDARY))
-                        .child("Left trigger (L2)"),
-                )
-                .child(l2_grid)
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(color(TEXT_MUTED))
-                        .child(l2_desc),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(color(TEXT_SECONDARY))
-                        .child("Right trigger (R2)"),
-                )
-                .child(r2_grid)
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(color(TEXT_MUTED))
-                        .child(r2_desc),
-                ),
-        );
-
-        let build_custom_block = |is_left: bool,
-                                  cfg: crate::engine::profile::CustomTriggerConfig,
-                                  cx: &mut Context<Self>|
-         -> Div {
-            let side_tag = if is_left { "L2" } else { "R2" };
-            let mut mode_pills = div().flex().flex_wrap().gap_2();
-            for mode in CustomTriggerMode::ALL {
-                let active = cfg.mode == mode;
-                mode_pills = mode_pills.child(
-                    pill_button(
-                        SharedString::from(format!("tp-cust-{side_tag}-{}", mode.label())),
-                        mode.label(),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = true;
-                        if is_left {
-                            s.left_custom_trigger.mode = mode;
-                        } else {
-                            s.right_custom_trigger.mode = mode;
-                        }
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-            let (s_sl, e_sl, f_sl, fq_sl) = if is_left {
-                (
-                    ActiveSlider::CustomLeftStart,
-                    ActiveSlider::CustomLeftEnd,
-                    ActiveSlider::CustomLeftForce,
-                    ActiveSlider::CustomLeftFreq,
-                )
-            } else {
-                (
-                    ActiveSlider::CustomRightStart,
-                    ActiveSlider::CustomRightEnd,
-                    ActiveSlider::CustomRightForce,
-                    ActiveSlider::CustomRightFreq,
-                )
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(color(TEXT_SECONDARY))
-                        .child(format!("{side_tag} custom parameters")),
-                )
-                .child(mode_pills)
-                .child(self.render_slider_row_range(
-                    "Start zone",
-                    format!("{}", cfg.start_position),
-                    cfg.start_position as f32 / 8.0,
-                    "0",
-                    "8",
-                    ACCENT,
-                    s_sl,
-                    cx,
-                ))
-                .child(self.render_slider_row_range(
-                    "End zone",
-                    format!("{}", cfg.end_position),
-                    (cfg.end_position.saturating_sub(1)) as f32 / 8.0,
-                    "1",
-                    "9",
-                    ACCENT,
-                    e_sl,
-                    cx,
-                ))
-                .child(self.render_slider_row_range(
-                    "Strength",
-                    format!("{}/8", cfg.strength),
-                    (cfg.strength.saturating_sub(1)) as f32 / 7.0,
-                    "1",
-                    "8",
-                    ACCENT,
-                    f_sl,
-                    cx,
-                ))
-                .child(self.render_slider_row_range(
-                    "Frequency",
-                    format!("{} Hz", cfg.frequency),
-                    (cfg.frequency.saturating_sub(1)) as f32 / 99.0,
-                    "1",
-                    "100",
-                    ZONE_SECONDARY,
-                    fq_sl,
-                    cx,
-                ))
-        };
-
-        if profile.override_triggers && profile.left_trigger_preset == TriggerPreset::Custom {
-            adaptive_card = adaptive_card.child(build_custom_block(
-                true,
-                profile.left_custom_trigger,
-                cx,
-            ));
-        }
-        if profile.override_triggers && profile.right_trigger_preset == TriggerPreset::Custom {
-            adaptive_card = adaptive_card.child(build_custom_block(
-                false,
-                profile.right_custom_trigger,
-                cx,
-            ));
-        }
-
-        let trig_dz_pct = (profile.triggers.deadzone as f32 * 100.0 / 255.0).round() as u32;
-        let trig_dz_row = self.render_slider_row(
-            if profile.link_triggers {
-                "Trigger deadzone"
-            } else {
-                "L2 deadzone"
-            },
-            format!("{trig_dz_pct}%"),
-            trig_dz_pct as f32 / MAX_TRIGGER_DZ_PCT,
-            ACCENT,
-            ActiveSlider::Trigger,
-            cx,
-        );
-
-        let mut hair_pills = div().flex().flex_wrap().gap_2();
-        for (label, threshold) in HAIR_TRIGGER_STEPS {
-            let active = profile.triggers.hair_trigger == threshold;
-            hair_pills = hair_pills.child(
-                pill_button(SharedString::from(format!("tp-ht-{label}")), label, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).triggers.hair_trigger = threshold;
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-        }
-
-        let rumble_slider_row = self.render_slider_row_range(
-            "Rumble intensity",
-            format!("{}%", (profile.rumble_strength * 100.0).round() as u32),
-            profile.rumble_strength,
-            "0%",
-            "100%",
-            WARN,
-            ActiveSlider::RumbleStrength,
-            cx,
-        );
-
-        let mut tuning_card = section_card_with_action(
-            "Hair trigger & rumble motors",
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(color(TEXT_SECONDARY))
-                        .child("Separate R2 & L2"),
-                )
-                .child(
-                    toggle_switch("tp-link-trig", !profile.link_triggers).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let s = this.config.settings_mut_for(this.edit_mac());
-                            s.link_triggers = !s.link_triggers;
-                            this.commit_config(cx);
-                        },
-                    )),
-                ),
-        )
-        .flex_1()
-            .child(trig_dz_row)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child(if profile.link_triggers {
-                                "Hair trigger cap"
-                            } else {
-                                "L2 hair cap"
-                            }),
-                    )
-                    .child(hair_pills),
-            );
-
-        if !profile.link_triggers {
-            let r2_dz_pct =
-                (profile.right_trigger_tuning.deadzone as f32 * 100.0 / 255.0).round() as u32;
-            let r2_dz_row = self.render_slider_row(
-                "R2 deadzone",
-                format!("{r2_dz_pct}%"),
-                r2_dz_pct as f32 / MAX_TRIGGER_DZ_PCT,
-                ACCENT,
-                ActiveSlider::RightTriggerDz,
-                cx,
-            );
-            let mut r2_hair_pills = div().flex().flex_wrap().gap_2();
-            for (label, threshold) in HAIR_TRIGGER_STEPS {
-                let active = profile.right_trigger_tuning.hair_trigger == threshold;
-                r2_hair_pills = r2_hair_pills.child(
-                    pill_button(SharedString::from(format!("tp-r2-ht-{label}")), label, active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config
-                                .active_settings_mut()
-                                .right_trigger_tuning
-                                .hair_trigger = threshold;
-                            this.commit_config(cx);
-                        })),
-                );
-            }
-            tuning_card = tuning_card.child(r2_dz_row).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child("R2 hair cap"),
-                    )
-                    .child(r2_hair_pills),
-            );
-        }
-
-        let tuning_card = tuning_card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(setting_row(
-                    "Rumble feedback",
-                    "Enable standard in-game controller vibration",
-                    toggle_switch("tp-rumble-sw", profile.enable_rumble).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let s = this.config.settings_mut_for(this.edit_mac());
-                            s.enable_rumble = !s.enable_rumble;
-                            this.commit_config(cx);
-                        },
-                    )),
-                ))
-                .child(rumble_slider_row)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("Test motors"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(subtle_button("tp-test-left", "Left").on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        if let Some(eng) = &this.engine {
-                                            eng.trigger_test_rumble(200, 0, 400);
-                                        }
-                                    }),
-                                ))
-                                .child(subtle_button("tp-test-right", "Right").on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        if let Some(eng) = &this.engine {
-                                            eng.trigger_test_rumble(0, 200, 400);
-                                        }
-                                    }),
-                                ))
-                                .child(subtle_button("tp-test-both", "Both").on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        if let Some(eng) = &this.engine {
-                                            eng.trigger_test_rumble(200, 200, 400);
-                                        }
-                                    }),
-                                )),
-                        ),
-                )
-                .child(meter_row("Large motor", snap.rumble_large, WARN))
-                .child(meter_row("Small motor", snap.rumble_small, WARN)),
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Triggers & haptics"),
-                    )
-                    .child(self.render_raw_output_toggle(cx)),
-            )
-            .child(travel_card)
-            .child(div().flex().gap_4().child(adaptive_card).child(tuning_card))
-    }
-
-    /// Page: Audio & mic (Virtual Windows Audio Device + Bluetooth Speaker, Mic & HD Haptics)
-    fn render_audio_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let mic_gain_row = self.render_slider_row_range(
-            "Microphone gain",
-            format!("{}%", (profile.bt_mic_gain * 100.0).round() as u32),
-            (profile.bt_mic_gain / 2.0).clamp(0.0, 1.0),
-            "0%",
-            "200%",
-            SUCCESS,
-            ActiveSlider::BtMicGain,
-            cx,
-        );
-
-        let spk_vol_row = self.render_slider_row_range(
-            "Speaker volume",
-            format!("{}%", (profile.bt_speaker_volume * 100.0).round() as u32),
-            profile.bt_speaker_volume,
-            "0%",
-            "100%",
-            ACCENT,
-            ActiveSlider::BtSpeakerVolume,
-            cx,
-        );
-
-        let hap_gain_row = self.render_slider_row_range(
-            "Haptics intensity",
-            format!("{}%", (profile.bt_haptics_gain * 100.0).round() as u32),
-            profile.bt_haptics_gain,
-            "0%",
-            "100%",
-            WARN,
-            ActiveSlider::BtHapticsGain,
-            cx,
-        );
-
-        let mut route_pills = div().flex().flex_wrap().w_full().gap_2();
-        for route in BtAudioRoute::ALL {
-            let active = profile.bt_audio_route == route;
-            route_pills = route_pills.child(
-                pill_button(
-                    format!("bt-route-{}", route.label()),
-                    route.label(),
-                    active,
-                )
-                .flex_1()
-                .min_w(px(0.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.settings_mut_for(this.edit_mac()).bt_audio_route = route;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut mic_route_pills = div().flex().flex_wrap().w_full().gap_2();
-        for route in BtMicRoute::ALL {
-            let active = profile.bt_mic_route == route;
-            mic_route_pills = mic_route_pills.child(
-                pill_button(
-                    format!("bt-mic-route-{}", route.label()),
-                    route.label(),
-                    active,
-                )
-                .flex_1()
-                .min_w(px(0.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.settings_mut_for(this.edit_mac()).bt_mic_route = route;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let cloak_on = self
-            .engine
-            .as_ref()
-            .is_some_and(Engine::is_cloak_enabled);
-
-        let mic_hint = if snap.mic_muted_hw {
-            "Muted on controller — press the mute button to unmute."
-        } else if snap.mic_connected {
-            "3.5 mm headset microphone detected."
-        } else {
-            "Opens automatically when an app records from the DualSense microphone."
-        };
-        #[cfg(target_os = "linux")]
-        let mic_hint = if snap.active && snap.transport == Transport::Bluetooth {
-            if snap.bt_mic_driver_conflict {
-                "Bluetooth mic paused: the Linux controller driver treats audio as mute-button presses. Use USB for the microphone."
-            } else if !profile.virtual_mic_device {
-                "Enable the virtual microphone to see its input level."
-            } else if !cloak_on {
-                "Enable controller cloaking to use the Bluetooth microphone."
-            } else if snap.mic_muted_hw || snap.mic_connected || snap.bt_mic_streaming {
-                mic_hint
-            } else {
-                "Start a mic test or select the DualSense microphone in your recording app."
-            }
-        } else {
-            mic_hint
-        };
-        #[cfg(target_os = "linux")]
-        let mic_test = (snap.active && snap.transport == Transport::Bluetooth && profile.virtual_mic_device
-            && cloak_on && !snap.bt_mic_driver_conflict).then(|| {
-            use crate::engine::mic_meter::{MicMeter, MicSource};
-            let id = snap.session_id;
-            let testing = self.mic_meter.as_ref().is_some_and(|m| m.session_id() == id);
-            div().flex().justify_end().child(
-                subtle_button("bt-test-mic", if testing { "Stop mic test" } else { "Test microphone" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mic_meter = if testing { None } else { Some(MicMeter::start(id, MicSource::Bluetooth)) };
-                        cx.notify();
-                    })),
-            )
-        });
-        #[cfg(not(target_os = "linux"))]
-        let mic_test: Option<Div> = None;
-        let mut virtual_audio_card = section_card(platform_text::AUDIO_DEVICE_CARD_TITLE);
-
-        if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
-            virtual_audio_card = virtual_audio_card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(color(WELL_BG))
-                    .border_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(TEXT_SECONDARY))
-                            .child(platform_text::AUDIO_DEVICE_REQUIREMENT),
-                    )
-                    .child(
-                        subtle_button("va-open-settings", platform_text::OPEN_DRIVER_SETTINGS)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = ActivePage::Settings;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-
-        if profile.virtual_mic_device && !cloak_on {
-            let can_cloak_now = self.hidhide_available && profile.emulation != EmulationMode::None;
-            let mut cloak_warn = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(color(WARN_SURFACE))
-                .border_1()
-                .border_color(color(WARN_BORDER))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(color(WARN))
-                        .child(platform_text::AUDIO_CLOAK_WARNING),
-                );
-            if can_cloak_now {
-                cloak_warn = cloak_warn.child(
-                    subtle_button("va-enable-cloak", "Enable cloaking").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(eng) = &this.engine {
-                                if eng.set_cloak_enabled(true).is_ok() {
-                                    this.config.cloak_physical = true;
-                                    this.commit_config(cx);
-                                }
-                            }
-                        },
-                    )),
-                );
-            }
-            virtual_audio_card = virtual_audio_card.child(cloak_warn);
-        }
-
-        virtual_audio_card = virtual_audio_card.child(
-            div()
-                .flex()
-                .gap_6()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .pb_3()
-                                .border_b_1()
-                                .border_color(color(BORDER))
-                                .child(setting_row(
-                                    "Enable DualSense speaker",
-                                    platform_text::AUDIO_SPEAKER_DESC,
-                                    toggle_switch(
-                                        "va-speaker-toggle",
-                                        profile.virtual_speaker_device,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        {
-                                            let s = this.config.settings_mut_for(this.edit_mac());
-                                            s.virtual_speaker_device = !s.virtual_speaker_device;
-                                            s.virtual_audio_device =
-                                                s.virtual_speaker_device || s.virtual_mic_device;
-                                        }
-                                        this.commit_config(cx);
-                                    })),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(color(TEXT_SECONDARY))
-                                        .child("Output route"),
-                                )
-                                .child(route_pills),
-                        )
-                        .child(spk_vol_row)
-                        .child(meter_row("Speaker output", snap.bt_speaker_level, ACCENT))
-                        .child(
-                            div().flex().justify_end().child(
-                                subtle_button("bt-test-speaker", "Test chime").on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        if let Some(eng) = &this.engine {
-                                            eng.trigger_test_bt_speaker();
-                                        }
-                                    }),
-                                ),
-                            ),
-                        ),
-                )
-                .child(div().w(px(1.0)).bg(color(BORDER)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .pb_3()
-                                .border_b_1()
-                                .border_color(color(BORDER))
-                                .child(setting_row(
-                                    "Enable DualSense microphone",
-                                    platform_text::AUDIO_MIC_DESC,
-                                    toggle_switch("va-mic-toggle", profile.virtual_mic_device)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let next_on = {
-                                                let s = this.config.settings_mut_for(this.edit_mac());
-                                                s.virtual_mic_device = !s.virtual_mic_device;
-                                                s.virtual_audio_device = s.virtual_speaker_device
-                                                    || s.virtual_mic_device;
-                                                s.virtual_mic_device
-                                            };
-                                            if next_on && this.hidhide_available {
-                                                let emu = this.config.settings_for(this.edit_mac()).emulation;
-                                                if emu != EmulationMode::None {
-                                                    if let Some(eng) = &this.engine {
-                                                        if !eng.is_cloak_enabled()
-                                                            && eng.set_cloak_enabled(true).is_ok()
-                                                        {
-                                                            this.config.cloak_physical = true;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            this.commit_config(cx);
-                                        })),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(color(TEXT_SECONDARY))
-                                        .child("Input route"),
-                                )
-                                .child(mic_route_pills),
-                        )
-                        .child(mic_gain_row)
-                        .child(meter_row(
-                            "Microphone input",
-                            self.mic_meter_level().unwrap_or(snap.bt_mic_level),
-                            SUCCESS,
-                        ))
-                        .children(mic_test)
-                        .when(snap.transport == Transport::Usb, |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child(platform_text::USB_MIC_NOTE),
-                            )
-                        })
-                        .child(
-                            div()
-                                .min_h(px(32.0))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(if snap.mic_muted_hw {
-                                            WARN
-                                        } else {
-                                            TEXT_MUTED
-                                        }))
-                                        .child(mic_hint),
-                                ),
-                        ),
-                ),
-        );
-
-        let haptics_card = section_card("Bluetooth HD haptics")
-            .child(setting_row(
-                "Audio-to-Haptics",
-                "Vibrate the controller in sync with PC bass and sound effects (replaces standard game rumble)",
-                toggle_switch("bt-hap-toggle", profile.bt_haptics_enabled).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.bt_haptics_enabled = !s.bt_haptics_enabled;
-                        this.commit_config(cx);
-                    }),
-                ),
-            ))
-            .child(hap_gain_row)
-            .child(meter_row("Haptics output", snap.bt_haptics_level, WARN))
-            .child(
-                div().flex().justify_end().child(
-                    subtle_button("bt-test-haptics", "Test HD haptics").on_click(
-                        cx.listener(|this, _, _, _| {
-                            if let Some(eng) = &this.engine {
-                                eng.trigger_test_bt_haptics();
-                            }
-                        }),
-                    ),
-                ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Audio & mic"),
-                    )
-                    .child(self.render_raw_output_toggle(cx)),
-            )
-            .child(virtual_audio_card)
-            .child(haptics_card)
-    }
-
-    /// Page 4: Lighting & player LEDs
-    fn render_lighting_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let custom_color_active =
-            profile.override_lightbar && profile.lightbar_mode.uses_custom_color();
-
-        let make_rgb_tile = |name: &'static str, rgb_val: [u8; 3], cx: &mut Context<Self>| {
-            let active = custom_color_active && profile.lightbar_rgb == rgb_val;
-            let hex = rgb_to_u32(rgb_val);
-            let hex_text = format!("#{:02X}{:02X}{:02X}", rgb_val[0], rgb_val[1], rgb_val[2]);
-            div()
-                .id(SharedString::from(format!("lp-rgb-{name}")))
-                .flex_1()
-                .min_w(px(124.0))
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(color(if active { SURFACE_ALT } else { WELL_BG }))
-                .border_1()
-                .border_color(color(if active { BORDER_STRONG } else { BORDER }))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|s| s.border_color(color(BORDER_STRONG)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.set_custom_lightbar_rgb(rgb_val);
-                    this.sync_picker_hsv();
-                    this.commit_config(cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(20.0))
-                                .rounded(px(5.0))
-                                .bg(color(if hex == 0 { SURFACE } else { hex }))
-                                .border_1()
-                                .border_color(color(BORDER_STRONG))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT))
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(TEXT_MUTED))
-                                        .child(hex_text),
-                                ),
-                        ),
-                )
-                .child(if active {
-                    check_icon(14.0, ACCENT)
-                } else {
-                    div()
-                })
-        };
-
-        let mut row1 = div().flex().gap_2();
-        for (name, rgb_val) in &RGB_SWATCHES[..4] {
-            row1 = row1.child(make_rgb_tile(name, *rgb_val, cx));
-        }
-        let mut row2 = div().flex().gap_2();
-        for (name, rgb_val) in &RGB_SWATCHES[4..] {
-            row2 = row2.child(make_rgb_tile(name, *rgb_val, cx));
-        }
-        let swatch_grid = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child("Quick presets"),
-            )
-            .child(row1)
-            .child(row2);
-
-        let cur_rgb = profile.lightbar_rgb;
-        let cur_hex = rgb_to_u32(cur_rgb);
-        let game_controlling_lb = !profile.override_lightbar && snap.active_lightbar_rgb.is_some();
-        let active_rgb = if custom_color_active {
-            cur_rgb
-        } else if profile.override_lightbar {
-            snap.active_lightbar_rgb.unwrap_or(cur_rgb)
-        } else {
-            snap.active_lightbar_rgb.unwrap_or([0, 112, 255])
-        };
-        let active_hex = rgb_to_u32(active_rgb);
-
-        let (hue, sat, val) = self.picker_hsv;
-
-        let sv_pad = sv_color_pad(hue, sat, val, cur_hex, Rc::clone(&self.sv_pad_bounds))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.start_sv_drag(ev.position.x, ev.position.y, cx);
-                }),
-            );
-
-        let hue_bar = hue_slider_bar(
-            hue,
-            ActiveSlider::HueBar.slot(),
-            Rc::clone(&self.slider_bounds),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                this.start_slider_drag(ActiveSlider::HueBar, ev.position.x, cx);
-            }),
-        );
-
-        let make_channel_row = |ch_label: &'static str,
-                                ch_val: u8,
-                                min_hex: u32,
-                                max_hex: u32,
-                                slider: ActiveSlider,
-                                cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_MUTED))
-                        .child(ch_label),
-                )
-                .child(
-                    rgb_channel_bar(
-                        min_hex,
-                        max_hex,
-                        ch_val as f32 / 255.0,
-                        cur_hex,
-                        slider.slot(),
-                        Rc::clone(&self.slider_bounds),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.start_slider_drag(slider, ev.position.x, cx);
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .w(px(40.0))
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .bg(color(SURFACE))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(color(TEXT))
-                        .child(format!("{ch_val}")),
-                )
-        };
-
-        let r_row = make_channel_row(
-            "R",
-            cur_rgb[0],
-            rgb_to_u32([0, cur_rgb[1], cur_rgb[2]]),
-            rgb_to_u32([255, cur_rgb[1], cur_rgb[2]]),
-            ActiveSlider::RedChannel,
-            cx,
-        );
-        let g_row = make_channel_row(
-            "G",
-            cur_rgb[1],
-            rgb_to_u32([cur_rgb[0], 0, cur_rgb[2]]),
-            rgb_to_u32([cur_rgb[0], 255, cur_rgb[2]]),
-            ActiveSlider::GreenChannel,
-            cx,
-        );
-        let b_row = make_channel_row(
-            "B",
-            cur_rgb[2],
-            rgb_to_u32([cur_rgb[0], cur_rgb[1], 0]),
-            rgb_to_u32([cur_rgb[0], cur_rgb[1], 255]),
-            ActiveSlider::BlueChannel,
-            cx,
-        );
-
-        let lb_is_numeric = (custom_color_active || game_controlling_lb) && active_hex != 0;
-        let lb_readout_el = div()
-            .text_size(px(13.0))
-            .text_color(color(if lb_is_numeric { TEXT } else { TEXT_SECONDARY }))
-            .child(if !profile.override_lightbar && !game_controlling_lb {
-                "Native or game default".to_owned()
-            } else if profile.override_lightbar && !custom_color_active {
-                format!("{} mode active", profile.lightbar_mode.label())
-            } else if active_hex == 0 {
-                "LED off".to_owned()
-            } else {
-                format!(
-                    "#{:02X}{:02X}{:02X}",
-                    active_rgb[0], active_rgb[1], active_rgb[2]
-                )
-            });
-
-        let color_picker_well = div()
-            .p_4()
-            .rounded(px(8.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(BORDER))
-            .flex()
-            .gap_5()
-            .child(sv_pad)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .size(px(28.0))
-                                            .rounded(px(6.0))
-                                            .bg(if !profile.override_lightbar && !game_controlling_lb {
-                                                color(ZONE_BLUE)
-                                            } else if active_hex == 0 {
-                                                color(SURFACE)
-                                            } else {
-                                                color(active_hex)
-                                            })
-                                            .border_1()
-                                            .border_color(color(BORDER_STRONG))
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(color(TEXT))
-                                                    .child("Custom color"),
-                                            )
-                                            .child(lb_readout_el),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child(format!("Hue {:.0}°", hue.round())),
-                            ),
-                    )
-                    .child(hue_bar)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(r_row)
-                            .child(g_row)
-                            .child(b_row),
-                    ),
-            );
-
-        let mut mode_pills = div().flex().flex_wrap().items_center().gap_2();
-        for mode in LightbarMode::ALL {
-            let active = profile.override_lightbar && profile.lightbar_mode == mode;
-            mode_pills = mode_pills.child(
-                pill_button(
-                    SharedString::from(format!("lp-mode-{}", mode.label())),
-                    mode.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.override_lightbar = true;
-                    s.lightbar_mode = mode;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let brightness_row = self.render_slider_row_range(
-            "Lightbar brightness",
-            format!("{}%", (profile.lightbar_brightness * 100.0).round() as u32),
-            profile.lightbar_brightness,
-            "0%",
-            "100%",
-            ACCENT,
-            ActiveSlider::LightbarBrightness,
-            cx,
-        );
-
-        let mut speed_pills = div().flex().flex_wrap().items_center().gap_2();
-        for (lbl, spd) in SENSITIVITY_STEPS {
-            let active = (profile.lightbar_speed - spd).abs() < 0.05;
-            speed_pills = speed_pills.child(
-                pill_button(SharedString::from(format!("lp-spd-{lbl}")), lbl, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_lightbar = true;
-                        s.lightbar_speed = spd;
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-        }
-
-        let mut rgb_card = section_card_with_action(
-            "Lightbar color",
-            override_toggle_with_label(
-                profile.override_lightbar,
-                toggle_switch("lp-lb-override", profile.override_lightbar).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_lightbar = !s.override_lightbar;
-                        this.commit_config(cx);
-                    },
-                )),
-            ),
-        )
-        .flex_1()
-        .child(color_picker_well)
-        .child(swatch_grid)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("Effect mode"),
-                        )
-                        .child(mode_pills),
-                )
-                .child(brightness_row),
-        );
-
-        if matches!(
-            profile.lightbar_mode,
-            LightbarMode::Breathing | LightbarMode::Rainbow
-        ) {
-            rgb_card = rgb_card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child("Animation speed"),
-                    )
-                    .child(speed_pills),
-            );
-        }
-
-        let mut led_cards = div().flex().flex_col().gap_2();
-        for (label, mask) in PLAYER_LED_OPTIONS {
-            let active = profile.override_lightbar && profile.player_leds == mask;
-            let mut segments = div().flex().items_center().gap_2();
-            for i in 0..5u8 {
-                let lit = (mask & (1 << i)) != 0;
-                segments = segments.child(
-                    div()
-                        .w(px(12.0))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(color(if lit {
-                            if active { ACCENT } else { TEXT }
-                        } else {
-                            BORDER_STRONG
-                        })),
-                );
-            }
-            led_cards = led_cards.child(
-                div()
-                    .id(SharedString::from(format!("lp-led-{label}")))
-                    .h(px(40.0))
-                    .px_3()
-                    .rounded(px(8.0))
-                    .bg(color(if active { SURFACE_ALT } else { WELL_BG }))
-                    .border_1()
-                    .border_color(color(if active { BORDER_STRONG } else { BORDER }))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(color(BORDER_STRONG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_lightbar = true;
-                        s.player_leds = mask;
-                        this.commit_config(cx);
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(color(if active { TEXT } else { TEXT_SECONDARY }))
-                            .child(if label == "Off" {
-                                "All off".to_owned()
-                            } else {
-                                format!("Player {}", label.trim_start_matches('P'))
-                            }),
-                    )
-                    .child(segments),
-            );
-        }
-
-        let mut led_bright_pills = div().flex().w_full().gap_2();
-        for br in LedBrightness::ALL {
-            let active = profile.player_led_brightness == br;
-            led_bright_pills = led_bright_pills.child(
-                pill_button(
-                    SharedString::from(format!("lp-bright-{}", br.label())),
-                    br.label(),
-                    active,
-                )
-                .flex_1()
-                .min_w(px(0.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.override_lightbar = true;
-                    s.player_led_brightness = br;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut mute_led_pills = div().flex().w_full().gap_2();
-        for mode in MicMuteLedOverride::ALL {
-            let active = profile.mic_mute_led == mode;
-            mute_led_pills = mute_led_pills.child(
-                pill_button(
-                    SharedString::from(format!("lp-mute-{}", mode.label())),
-                    mode.label(),
-                    active,
-                )
-                .flex_1()
-                .min_w(px(0.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.settings_mut_for(this.edit_mac()).mic_mute_led = mode;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut batt_thresh_pills = div().flex().w_full().gap_2();
-        for pct in [15u8, 20, 30] {
-            let active = profile.low_battery_threshold == pct;
-            batt_thresh_pills = batt_thresh_pills.child(
-                pill_button(
-                    SharedString::from(format!("lp-bth-{pct}")),
-                    format!("{pct}%"),
-                    active,
-                )
-                .flex_1()
-                .min_w(px(0.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.low_battery_alert = true;
-                    s.low_battery_threshold = pct;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut idle_dim_pills = div().flex().w_full().gap_2();
-        for (lbl, secs) in [("Off", 0u16), ("1m", 60), ("3m", 180), ("5m", 300)] {
-            let active = profile.idle_dim_secs == secs;
-            idle_dim_pills = idle_dim_pills.child(
-                pill_button(SharedString::from(format!("lp-idle-{lbl}")), lbl, active)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).idle_dim_secs = secs;
-                        this.commit_config(cx);
-                    })),
-            );
-        }
-
-        let leds_card = section_card("Player, mute & power LEDs")
-            .w(px(360.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_MUTED))
-                    .child("Select the 5-LED bar pattern beneath the touchpad"),
-            )
-            .child(led_cards)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("LED brightness"),
-                            )
-                            .child(led_bright_pills),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Mic mute LED"),
-                            )
-                            .child(mute_led_pills),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(setting_row(
-                        "Low-battery flash",
-                        "Pulse red lightbar when battery drops below threshold",
-                        toggle_switch("lp-lowbatt-sw", profile.low_battery_alert).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.low_battery_alert = !s.low_battery_alert;
-                                this.commit_config(cx);
-                            }),
-                        ),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Alert threshold"),
-                            )
-                            .child(batt_thresh_pills),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Idle dim timeout"),
-                            )
-                            .child(idle_dim_pills),
-                    ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Lighting & player LEDs"),
-                    )
-                    .child(self.render_raw_output_toggle(cx)),
-            )
-            .child(div().flex().gap_4().child(rgb_card).child(leds_card))
-    }
-
-    /// Page 5: Motion & button remap
-    fn render_motion_remap_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let mut source_grid = div().flex().flex_wrap().gap_2();
-        for src in RemappableButton::SOURCES {
-            let win_mic_locked =
-                src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic;
-            let dst = profile.button_map.get(src);
-            let act = profile.action_map.get(src);
-            let has_act = !act.is_none();
-            let is_custom = win_mic_locked || dst != src || has_act;
-            if src.is_edge_only() && !snap.is_edge && !is_custom {
-                continue;
-            }
-            let is_sel = self.selected_remap_src == Some(src);
-            let badge_text = if win_mic_locked {
-                platform_text::SYS_MIC_BADGE.to_owned()
-            } else if has_act {
-                act.format_label()
-            } else if dst != src {
-                format!("→ {}", dst.label())
-            } else {
-                dst.label().to_owned()
-            };
-            source_grid = source_grid.child(
-                div()
-                    .id(SharedString::from(format!("mr-src-{}", src.label())))
-                    .w(px(148.0))
-                    .flex_1()
-                    .min_w(px(136.0))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(color(if is_sel {
-                        SURFACE_HOVER
-                    } else if is_custom {
-                        SURFACE_ALT
-                    } else {
-                        WELL_BG
-                    }))
-                    .border_1()
-                    .border_color(color(if is_sel {
-                        ACCENT
-                    } else if is_custom {
-                        BORDER_STRONG
-                    } else {
-                        BORDER
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(color(BORDER_STRONG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording_hotkey = None;
-                        this.selected_remap_src = if this.selected_remap_src == Some(src) {
-                            None
-                        } else {
-                            Some(src)
-                        };
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child(src.label()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(if win_mic_locked {
-                                SUCCESS
-                            } else if !has_act && dst == RemappableButton::None {
-                                DANGER
-                            } else if is_custom {
-                                ACCENT
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .child(badge_text),
-                    ),
-            );
-        }
-
-        let turbo_dd_open = self.open_turbo_dropdown;
-        let turbo_capturing = self.capturing_turbo_button.is_some();
-        let turbo_dd_bounds = Rc::clone(&self.turbo_dropdown_bounds);
-        let turbo_dd_btn = div()
-            .id("mr-tb-dd")
-            .relative()
-            .h(px(32.0))
-            .min_w(px(124.0))
-            .px_3()
-            .rounded(px(8.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(if turbo_dd_open { ACCENT } else { BORDER }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .cursor_pointer()
-            .hover(move |st| {
-                st.bg(color(SURFACE_ALT)).border_color(color(if turbo_dd_open {
-                    ACCENT
-                } else {
-                    BORDER_STRONG
-                }))
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.capturing_turbo_button = None;
-                this.open_turbo_dropdown = !this.open_turbo_dropdown;
-                if this.open_turbo_dropdown {
-                    window.focus(&this.focus_handle);
-                }
-                cx.notify();
-            }))
-            .child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        move |bounds, _, _| {
-                            *turbo_dd_bounds.borrow_mut() = bounds;
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
-                ),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(TEXT))
-                    .whitespace_nowrap()
-                    .child(profile.turbo.target.label()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child(if turbo_dd_open { "▴" } else { "▾" }),
-            );
-
-        let mut turbo_listen_btn = div()
-            .id("mr-tb-listen")
-            .h(px(32.0))
-            .px_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(color(if turbo_capturing { ACCENT } else { BORDER }))
-            .bg(color(if turbo_capturing {
-                SURFACE_HOVER
-            } else {
-                SURFACE_ALT
-            }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(13.0))
-            .font_weight(if turbo_capturing {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(color(if turbo_capturing {
-                TEXT
-            } else {
-                TEXT_SECONDARY
-            }))
-            .whitespace_nowrap()
-            .flex_shrink_0()
-            .cursor_pointer()
-            .hover(move |st| {
-                if turbo_capturing {
-                    st
-                } else {
-                    st.bg(color(SURFACE_HOVER))
-                        .border_color(color(BORDER_STRONG))
-                        .text_color(color(TEXT))
-                }
-            })
-            .tooltip(text_tooltip(if turbo_capturing {
-                "Press a button on your controller, or click / press Esc to cancel"
-            } else if snap.active {
-                "Press the button you want on your controller"
-            } else {
-                "Connect a controller to select a button by pressing it"
-            }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_turbo_button_capture(window, cx);
-            }))
-            .child(if turbo_capturing {
-                "Press a button…"
-            } else {
-                "Press to select"
-            });
-        if !snap.active && !turbo_capturing {
-            turbo_listen_btn = turbo_listen_btn.opacity(0.45);
-        }
-
-        let turbo_target_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_SECONDARY))
-                    .child("Target button"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(turbo_dd_btn)
-                    .child(turbo_listen_btn),
-            );
-
-        let mut turbo_rates = div().flex().flex_wrap().gap_2();
-        for rate in [5u8, 10, 15, 20] {
-            let active = profile.turbo.rate_hz == rate;
-            turbo_rates = turbo_rates.child(
-                pill_button(
-                    SharedString::from(format!("mr-tbr-{rate}")),
-                    format!("{rate} Hz"),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.turbo.enabled = true;
-                    s.turbo.rate_hz = rate;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let custom_count = profile.button_map.custom_count() + profile.action_map.custom_count();
-        let mut remap_card = section_card_with_action(
-            "Button remapping & hotkeys",
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(color(TEXT_MUTED))
-                        .child(if custom_count == 0 {
-                            "1:1 default".to_owned()
-                        } else {
-                            format!("{custom_count} customized")
-                        }),
-                )
-                .child(
-                    subtle_button("mr-map-reset-all", "Reset all").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let s = this.config.settings_mut_for(this.edit_mac());
-                            s.button_map = Default::default();
-                            s.action_map = Default::default();
-                            this.selected_remap_src = None;
-                            this.recording_hotkey = None;
-                            this.commit_config(cx);
-                        },
-                    )),
-                ),
-        )
-        .flex_1()
-        .child(
-            div()
-                .pb_2()
-                .border_b_1()
-                .border_color(color(BORDER))
-                .child(setting_row(
-                    platform_text::SYS_MIC_TOGGLE_TITLE,
-                    platform_text::SYS_MIC_TOGGLE_DESC,
-                    toggle_switch(
-                        "mr-win-mic-sw",
-                        profile.mic_button_controls_windows_mic,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.mic_button_controls_windows_mic = !s.mic_button_controls_windows_mic;
-                        if s.mic_button_controls_windows_mic
-                            && matches!(
-                                this.recording_hotkey,
-                                Some(
-                                    HotkeyRecordTarget::SingleKey(RemappableButton::MicMute)
-                                        | HotkeyRecordTarget::MacroStep(RemappableButton::MicMute)
-                                )
-                            )
-                        {
-                            this.recording_hotkey = None;
-                        }
-                        this.commit_config(cx);
-                    })),
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(color(TEXT_MUTED))
-                .child("Click any button (e.g. Mic Mute) to remap or bind a keyboard hotkey, media key, or macro"),
-        )
-        .child(source_grid);
-
-        if let Some(src) = self.selected_remap_src {
-            if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
-                remap_card = remap_card.child(status_info_pill(platform_text::SYS_MIC_LOCKED_INFO));
-            } else {
-            let cur_dst = profile.button_map.get(src);
-            let mut dst_pills = div().flex().flex_wrap().gap_1().child(
-                pill_button("mr-dst-off", "Off", cur_dst == RemappableButton::None).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.config
-                            .active_settings_mut()
-                            .button_map
-                            .set(src, RemappableButton::None);
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-            for dst in RemappableButton::SOURCES {
-                if dst.is_edge_only() && !snap.is_edge && cur_dst != dst {
-                    continue;
-                }
-                let active = cur_dst == dst;
-                dst_pills = dst_pills.child(
-                    pill_button(
-                        SharedString::from(format!("mr-dst-{}", dst.label())),
-                        dst.label(),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, dst);
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-
-            let mut tray_actions = div().flex().items_center().gap_2().child(
-                subtle_button("mr-dst-reset-one", "Reset").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, src);
-                        this.commit_config(cx);
-                    },
-                )),
-            );
-            if cur_dst != src && cur_dst != RemappableButton::None {
-                tray_actions = tray_actions.child(
-                    subtle_button("mr-dst-swap", format!("Swap with {}", cur_dst.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let map = &mut this.config.settings_mut_for(this.edit_mac()).button_map;
-                            map.set(src, src);
-                            map.swap(src, cur_dst);
-                            this.commit_config(cx);
-                        })),
-                );
-            }
-
-            let cur_act = profile.action_map.get(src);
-            let recording_single = self.recording_hotkey == Some(HotkeyRecordTarget::SingleKey(src));
-            let recording_macro = self.recording_hotkey == Some(HotkeyRecordTarget::MacroStep(src));
-
-            let mut hotkey_actions = div().flex().flex_wrap().items_center().gap_2().child(
-                pill_button(
-                    "mr-act-rec",
-                    if recording_single {
-                        platform_text::HOTKEY_RECORD_PROMPT
-                    } else {
-                        "Record hotkey"
-                    },
-                    recording_single,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_hotkey_recording(HotkeyRecordTarget::SingleKey(src), window, cx);
-                })),
-            );
-
-            if let ButtonAction::Key {
-                vk,
-                modifiers,
-                hold,
-            } = cur_act
-            {
-                hotkey_actions = hotkey_actions
-                    .child(
-                        pill_button(
-                            "mr-act-hold",
-                            if hold { "Mode: Hold" } else { "Mode: Tap" },
-                            hold,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
-                                src,
-                                ButtonAction::Key {
-                                    vk,
-                                    modifiers,
-                                    hold: !hold,
-                                },
-                            );
-                            this.commit_config(cx);
-                        })),
-                    )
-                    .child(subtle_button("mr-act-test", "Test").on_click(cx.listener(
-                        move |_, _, _, _| {
-                            send_combo_tap(vk, modifiers);
-                        },
-                    )));
-            }
-
-            if !cur_act.is_none() {
-                hotkey_actions = hotkey_actions.child(
-                    subtle_button("mr-act-clear", "Clear").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.config
-                                .active_settings_mut()
-                                .action_map
-                                .set(src, ButtonAction::None);
-                            this.recording_hotkey = None;
-                            this.commit_config(cx);
-                        },
-                    )),
-                );
-            }
-
-            let quick_hotkeys: [(&str, u16, u8); 16] = [
-                ("Ctrl+Shift+M", 0x4D, MOD_CTRL | MOD_SHIFT),
-                ("Ctrl+Shift+D", 0x44, MOD_CTRL | MOD_SHIFT),
-                ("F13", 0x7C, 0),
-                ("F14", 0x7D, 0),
-                ("F15", 0x7E, 0),
-                ("F16", 0x7F, 0),
-                ("PrintScr", 0x2C, 0),
-                ("Alt+F10", 0x79, MOD_ALT),
-                ("LAlt", 0xA4, 0),
-                ("RAlt", 0xA5, 0),
-                ("LCtrl", 0xA2, 0),
-                ("RCtrl", 0xA3, 0),
-                ("LShift", 0xA0, 0),
-                ("RShift", 0xA1, 0),
-                (platform_text::QUICK_KEY_LEFT_META, 0x5B, 0),
-                (platform_text::QUICK_KEY_RIGHT_META, 0x5C, 0),
-            ];
-            let mut quick_hk_row = div().flex().flex_wrap().gap_1();
-            for (label, vk, mods) in quick_hotkeys {
-                let active = matches!(
-                    cur_act,
-                    ButtonAction::Key {
-                        vk: cvk,
-                        modifiers: cm,
-                        ..
-                    } if cvk == vk && cm == mods
-                );
-                quick_hk_row = quick_hk_row.child(
-                    pill_button(SharedString::from(format!("mr-qhk-{label}")), label, active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.recording_hotkey = None;
-                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
-                                src,
-                                ButtonAction::Key {
-                                    vk,
-                                    modifiers: mods,
-                                    hold: false,
-                                },
-                            );
-                            this.commit_config(cx);
-                        })),
-                );
-            }
-
-            let mut media_row = div().flex().flex_wrap().gap_1();
-            for mk in MediaKey::ALL {
-                let active = cur_act == ButtonAction::Media(mk);
-                media_row = media_row.child(
-                    pill_button(
-                        SharedString::from(format!("mr-mk-{}", mk.label())),
-                        mk.label(),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording_hotkey = None;
-                        this.config
-                            .active_settings_mut()
-                            .action_map
-                            .set(src, ButtonAction::Media(mk));
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-
-            let macro_summary = match cur_act {
-                ButtonAction::Macro { steps, len } if len > 0 => {
-                    let parts: Vec<String> = steps
-                        .iter()
-                        .take((len as usize).min(MAX_MACRO_STEPS))
-                        .map(|st| {
-                            format!(
-                                "{} ({}ms)",
-                                format_key_combo(st.vk, st.modifiers),
-                                st.delay_ms
-                            )
-                        })
-                        .collect();
-                    parts.join(" → ")
-                }
-                _ => "No macro steps — click + Record step to chain keys".to_owned(),
-            };
-
-            let mut delay_pills = div().flex().items_center().gap_1();
-            for ms in [25u16, 50, 100, 250] {
-                delay_pills = delay_pills.child(
-                    pill_button(
-                        SharedString::from(format!("mr-mdel-{ms}")),
-                        format!("{ms}ms"),
-                        self.macro_step_delay_ms == ms,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.macro_step_delay_ms = ms;
-                        cx.notify();
-                    })),
-                );
-            }
-
-            let mut macro_controls = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    pill_button(
-                        "mr-macro-add",
-                        if recording_macro {
-                            platform_text::MACRO_STEP_RECORD_PROMPT
-                        } else {
-                            "+ Record step"
-                        },
-                        recording_macro,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_hotkey_recording(
-                            HotkeyRecordTarget::MacroStep(src),
-                            window,
-                            cx,
-                        );
-                    })),
-                )
-                .child(delay_pills);
-
-            if let ButtonAction::Macro { steps, len } = cur_act {
-                if len > 0 {
-                    macro_controls = macro_controls.child(
-                        subtle_button("mr-macro-pop", "Undo step").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                let new_len = len.saturating_sub(1);
-                                let next = if new_len == 0 {
-                                    ButtonAction::None
-                                } else {
-                                    ButtonAction::Macro {
-                                        steps,
-                                        len: new_len,
-                                    }
-                                };
-                                this.config.settings_mut_for(this.edit_mac()).action_map.set(src, next);
-                                this.commit_config(cx);
-                            },
-                        )),
-                    );
-                }
-            }
-
-            remap_card = remap_card.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(color(WELL_BG))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(ACCENT))
-                                    .child(format!("Remap {} → {}", src.label(), cur_dst.label())),
-                            )
-                            .child(tray_actions),
-                    )
-                    .child(dst_pills)
-                    .child(
-                        div()
-                            .pt_2()
-                            .mt_1()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(color(TEXT))
-                                            .child(format!(
-                                                "Keyboard / Media / Macro: {}",
-                                                cur_act.format_label()
-                                            )),
-                                    ),
-                            )
-                            .child(hotkey_actions)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Quick hotkeys (Discord mute/deafen, F13–F16, capture)"),
-                            )
-                            .child(quick_hk_row)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Media keys"),
-                            )
-                            .child(media_row)
-                            .child(
-                                div()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(color(BORDER))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Macro sequence"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child(macro_summary),
-                                    )
-                                    .child(macro_controls),
-                            ),
-                    ),
-            );
-            }
-        }
-
-        let mut turbo_box = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_3()
-            .border_t_1()
-            .border_color(color(BORDER))
-            .child(setting_row(
-                "Turbo rapid-fire",
-                "Pulse the selected button at a fixed rate while held",
-                toggle_switch("mr-turbo-sw", profile.turbo.enabled).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.turbo.enabled = !s.turbo.enabled;
-                        this.commit_config(cx);
-                    },
-                )),
-            ))
-            .child(turbo_target_row)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child("Turbo rate"),
-                    )
-                    .child(turbo_rates),
-            );
-
-        if profile.turbo.enabled && profile.emulation == EmulationMode::None {
-            turbo_box = turbo_box.child(status_info_pill(
-                "Enable Xbox 360, DualShock 4, or DualSense emulation for games to receive Turbo pulses",
-            ));
-        }
-
-        let remap_card = remap_card.child(turbo_box);
-
-        let tp_enabled = profile.touchpad_mouse;
-        let mut tp_sens = div().flex().flex_wrap().gap_2();
-        if !tp_enabled {
-            tp_sens = tp_sens.opacity(0.45);
-        }
-        for (label, sens) in SENSITIVITY_STEPS {
-            let active = tp_enabled && (profile.touchpad_sensitivity - sens).abs() < 0.01;
-            tp_sens = tp_sens.child(
-                pill_button(SharedString::from(format!("mr-tps-{label}")), label, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.touchpad_mouse = true;
-                        s.touchpad_sensitivity = sens;
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-        }
-
-        let gyro_enabled = profile.gyro_mode != GyroAimMode::Off;
-        let mut gyro_outputs = div().flex().flex_wrap().gap_2();
-        for out_mode in GyroOutputMode::ALL {
-            let active = profile.gyro_output == out_mode;
-            gyro_outputs = gyro_outputs.child(
-                pill_button(
-                    SharedString::from(format!("mr-go-{}", out_mode.label())),
-                    out_mode.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.settings_mut_for(this.edit_mac()).gyro_output = out_mode;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut gyro_modes = div().flex().flex_wrap().gap_1();
-        for mode in GyroAimMode::ALL {
-            let active = profile.gyro_mode == mode;
-            gyro_modes = gyro_modes.child(
-                pill_button(
-                    SharedString::from(format!("mr-gm-{}", mode.label())),
-                    mode.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.settings_mut_for(this.edit_mac()).gyro_mode = mode;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut gyro_sens = div().flex().flex_wrap().gap_2();
-        if !gyro_enabled {
-            gyro_sens = gyro_sens.opacity(0.45);
-        }
-        for (label, sens) in SENSITIVITY_STEPS {
-            let active = gyro_enabled && (profile.gyro_sensitivity - sens).abs() < 0.01;
-            gyro_sens = gyro_sens.child(
-                pill_button(SharedString::from(format!("mr-gs-{label}")), label, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        if s.gyro_mode == GyroAimMode::Off {
-                            s.gyro_mode = GyroAimMode::HoldL2;
-                        }
-                        s.gyro_sensitivity = sens;
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-        }
-
-        let gyro_dz_row = self.render_slider_row_range(
-            "Gyro deadzone",
-            format!("{:.1}°/s", profile.gyro_deadzone),
-            profile.gyro_deadzone / MAX_GYRO_DZ,
-            "0°/s",
-            "8°/s",
-            ACCENT,
-            ActiveSlider::GyroDeadzone,
-            cx,
-        );
-
-        let imu_readout = div()
-            .px_3()
-            .py_2()
-            .rounded(px(8.0))
-            .bg(color(WELL_BG))
-            .border_1()
-            .border_color(color(BORDER))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(TEXT_SECONDARY))
-                    .child(format!(
-                        "Gyro  P {:+.1} · Y {:+.1} · R {:+.1} °/s",
-                        snap.gyro_dps[0], snap.gyro_dps[1], snap.gyro_dps[2]
-                    )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child(format!(
-                        "Accel X {:+.2} · Y {:+.2} · Z {:+.2} g",
-                        snap.accel_g[0], snap.accel_g[1], snap.accel_g[2]
-                    )),
-            );
-
-        let fs_on = profile.flick_stick_enabled;
-        let mut fs_turn_pills = div().flex().flex_wrap().items_center().gap_1();
-        if !fs_on {
-            fs_turn_pills = fs_turn_pills.opacity(0.45);
-        }
-        for (label, ppt) in [
-            ("2k", 2000.0f32),
-            ("4k", 4000.0),
-            ("8k", 8000.0),
-            ("12k", 12000.0),
-            ("16k", 16000.0),
-        ] {
-            let active = fs_on && (profile.flick_stick_pixels_per_turn - ppt).abs() < 100.0;
-            fs_turn_pills = fs_turn_pills.child(
-                pill_button(
-                    SharedString::from(format!("mr-fs-ppt-{}", ppt as u32)),
-                    label,
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.flick_stick_enabled = true;
-                    s.flick_stick_pixels_per_turn = ppt;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-        fs_turn_pills = fs_turn_pills
-            .child(subtle_button("mr-fs-dec", "-500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.settings_mut_for(this.edit_mac());
-                s.flick_stick_pixels_per_turn = (s.flick_stick_pixels_per_turn - 500.0).max(200.0);
-                this.commit_config(cx);
-            })))
-            .child(subtle_button("mr-fs-inc", "+500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.settings_mut_for(this.edit_mac());
-                s.flick_stick_pixels_per_turn =
-                    (s.flick_stick_pixels_per_turn + 500.0).min(40_000.0);
-                this.commit_config(cx);
-            })));
-
-        let mut fs_speed_pills = div().flex().flex_wrap().gap_1();
-        if !fs_on {
-            fs_speed_pills = fs_speed_pills.opacity(0.45);
-        }
-        for (label, ms) in [
-            ("Snappy (40ms)", 40u16),
-            ("Fast (80ms)", 80),
-            ("Smooth (130ms)", 130),
-        ] {
-            let active = fs_on && profile.flick_stick_flick_ms == ms;
-            fs_speed_pills = fs_speed_pills.child(
-                pill_button(SharedString::from(format!("mr-fs-ms-{ms}")), label, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.flick_stick_enabled = true;
-                        s.flick_stick_flick_ms = ms;
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-        }
-
-        let mut fs_thresh_pills = div().flex().flex_wrap().gap_1();
-        if !fs_on {
-            fs_thresh_pills = fs_thresh_pills.opacity(0.45);
-        }
-        for (label, th) in [("65%", 0.65f32), ("80%", 0.80), ("90%", 0.90)] {
-            let active = fs_on && (profile.flick_stick_threshold - th).abs() < 0.02;
-            fs_thresh_pills = fs_thresh_pills.child(
-                pill_button(SharedString::from(format!("mr-fs-th-{label}")), label, active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.flick_stick_enabled = true;
-                        s.flick_stick_threshold = th;
-                        this.commit_config(cx);
-                    })),
-            );
-        }
-
-        let mut flick_stick_box = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_3()
-            .border_t_1()
-            .border_color(color(BORDER))
-            .child(setting_row(
-                "Flick Stick (right stick)",
-                "Snap-turn camera to stick angle & sweep smoothly via mouse (centers virtual R-stick)",
-                toggle_switch("mr-fs-sw", fs_on).on_click(cx.listener(|this, _, _, cx| {
-                    let s = this.config.settings_mut_for(this.edit_mac());
-                    s.flick_stick_enabled = !s.flick_stick_enabled;
-                    this.commit_config(cx);
-                })),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(if fs_on { TEXT_SECONDARY } else { TEXT_MUTED }))
-                            .child(format!(
-                                "360° counts: {} px",
-                                profile.flick_stick_pixels_per_turn.round() as u32
-                            )),
-                    )
-                    .child(fs_turn_pills),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(if fs_on { TEXT_SECONDARY } else { TEXT_MUTED }))
-                            .child("Flick speed"),
-                    )
-                    .child(fs_speed_pills),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(if fs_on { TEXT_SECONDARY } else { TEXT_MUTED }))
-                            .child("Engage threshold"),
-                    )
-                    .child(fs_thresh_pills),
-            );
-
-        if fs_on
-            && (profile.gyro_output != GyroOutputMode::Mouse
-                || profile.gyro_mode == GyroAimMode::Off)
-        {
-            let warn_msg = if profile.gyro_output != GyroOutputMode::Mouse {
-                "Gyro is not mapped to Mouse — Flick Stick only turns horizontally; set \"Map gyro to\" to Mouse for vertical aiming"
-            } else {
-                "Gyro aim is Off — Flick Stick only turns horizontally; enable Gyro (Always On) for vertical aiming"
-            };
-            flick_stick_box = flick_stick_box.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(color(WARN_SURFACE))
-                    .border_1()
-                    .border_color(color(WARN_BORDER))
-                    .text_xs()
-                    .text_color(color(WARN))
-                    .child(warn_msg),
-            );
-        }
-
-        let motion_card = section_card("Touchpad, gyro & Flick Stick")
-            .flex_1()
-            .child(setting_row(
-                "Touchpad mouse",
-                "Use the DualSense touchpad as a desktop pointer",
-                toggle_switch("mr-tp-sw", profile.touchpad_mouse).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.touchpad_mouse = !s.touchpad_mouse;
-                        this.commit_config(cx);
-                    },
-                )),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(color(if tp_enabled {
-                                TEXT_SECONDARY
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .child("Touchpad sensitivity"),
-                    )
-                    .child(tp_sens),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        pill_button("mr-tp-scroll", "2-finger scroll", profile.touchpad_scroll)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.touchpad_scroll = !s.touchpad_scroll;
-                                this.commit_config(cx);
-                            })),
-                    )
-                    .child(
-                        pill_button("mr-tp-tap", "Tap to click", profile.touchpad_tap_to_click)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.touchpad_tap_to_click = !s.touchpad_tap_to_click;
-                                this.commit_config(cx);
-                            })),
-                    )
-                    .child(
-                        pill_button("mr-tp-split", "Split L/R click", profile.touchpad_split_click)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.touchpad_split_click = !s.touchpad_split_click;
-                                this.commit_config(cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Gyro aim activation"),
-                            )
-                            .child(gyro_modes),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .when(!gyro_enabled, |d| d.opacity(0.45))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(if gyro_enabled {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .child("Map gyro to"),
-                            )
-                            .child(gyro_outputs),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(if gyro_enabled {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .child("Gyro sensitivity"),
-                            )
-                            .child(gyro_sens),
-                    )
-                    .child(gyro_dz_row)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(pill_button("mr-gy-yaw", "Yaw", profile.gyro_use_yaw).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let s = this.config.settings_mut_for(this.edit_mac());
-                                    s.gyro_use_yaw = !s.gyro_use_yaw;
-                                    this.commit_config(cx);
-                                }),
-                            ))
-                            .child(
-                                pill_button("mr-gy-roll", "Roll", profile.gyro_use_roll).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_use_roll = !s.gyro_use_roll;
-                                        this.commit_config(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                pill_button("mr-gy-invx", "Invert X", profile.gyro_invert_x)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_invert_x = !s.gyro_invert_x;
-                                        this.commit_config(cx);
-                                    })),
-                            )
-                            .child(
-                                pill_button("mr-gy-invy", "Invert Y", profile.gyro_invert_y)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_invert_y = !s.gyro_invert_y;
-                                        this.commit_config(cx);
-                                    })),
-                            ),
-                    )
-                    .child(imu_readout),
-            )
-            .child(flick_stick_box);
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Motion & button remap"),
-                    )
-                    .child(self.render_raw_output_toggle(cx)),
-            )
-            .child(div().flex().gap_4().child(remap_card).child(motion_card))
-    }
-
-    /// Page: Device info & hardware diagnostics
-    fn render_device_info_page(&self, cx: &mut Context<Self>) -> Div {
-        let connected = !self.handles.is_empty();
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let model_str = if !connected {
-            "Disconnected".to_owned()
-        } else if snap.is_edge {
-            "DualSense Edge".to_owned()
-        } else {
-            "DualSense".to_owned()
-        };
-        let vid_pid_str = if connected && snap.product_id != 0 {
-            format!("0x054C:0x{:04X}", snap.product_id)
-        } else {
-            "—".to_owned()
-        };
-        let mac_str = if connected && snap.mac_address != [0; 6] {
-            let m = snap.mac_address;
-            format!(
-                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                m[0], m[1], m[2], m[3], m[4], m[5]
-            )
-        } else {
-            "Unavailable".to_owned()
-        };
-        let transport_str = if !connected {
-            "—"
-        } else {
-            match snap.transport {
-                Transport::Usb => "USB",
-                Transport::Bluetooth => "Bluetooth",
-            }
-        };
-        let fw_str = if connected && snap.firmware_version != 0 {
-            format!("0x{:08X}", snap.firmware_version)
-        } else {
-            "Unavailable".to_owned()
-        };
-        let hw_str = if connected && snap.hardware_version != 0 {
-            format!("0x{:08X}", snap.hardware_version)
-        } else {
-            "Unavailable".to_owned()
-        };
-        let fw_date_raw = String::from_utf8_lossy(&snap.firmware_date);
-        let fw_date_trimmed = fw_date_raw.trim_matches('\0').trim();
-        let fw_date_str = if connected && !fw_date_trimmed.is_empty() {
-            fw_date_trimmed.to_owned()
-        } else {
-            "Unavailable".to_owned()
-        };
-        let batt_str = if !connected {
-            "—".to_owned()
-        } else {
-            let st = match snap.battery_status {
-                BatteryStatus::Charging => "Charging",
-                BatteryStatus::Full => "Full",
-                BatteryStatus::Discharging => "Discharging",
-                BatteryStatus::TempOrVoltageError => "Temp/Volt Err",
-                BatteryStatus::Unknown => "Unknown",
-            };
-            format!("{}% ({st})", snap.battery_percent)
-        };
-        let poll_str = if connected {
-            format!("{:.0} Hz", snap.polling_hz)
-        } else {
-            "—".to_owned()
-        };
-        let conn_dur = if connected {
-            fmt_hms(snap.connected_secs)
-        } else {
-            "00:00:00".to_owned()
-        };
-        let idle_dur = if connected {
-            fmt_hms(snap.idle_secs)
-        } else {
-            "00:00:00".to_owned()
-        };
-        let audio_str = if !connected {
-            "—".to_owned()
-        } else {
-            let hp = if snap.headphone_connected { "Jack In" } else { "No Jack" };
-            let mic = if snap.mic_muted_hw {
-                "Mic Muted"
-            } else if snap.mic_connected {
-                "Mic Ready"
-            } else {
-                "Internal Mic"
-            };
-            format!("{hp} · {mic}")
-        };
-
-        let copy_summary = format!(
-            "Model: {model_str}\nVID:PID: {vid_pid_str}\nMAC: {mac_str}\nTransport: {transport_str}\nFirmware: {fw_str}\nBuild Date: {fw_date_str}\nHardware: {hw_str}\nBattery: {batt_str}\nPolling: {poll_str}\nConnected: {conn_dur}\nIdle: {idle_dur}\nAudio: {audio_str}"
-        );
-
-        let info_card = section_card_with_action(
-            "Hardware diagnostics",
-            subtle_button("di-copy-btn", "Copy info").on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
-                this.set_status_notice("Device info copied to clipboard", Some(NOTICE_TTL));
-                cx.notify();
-            })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .child(info_kv_tile("Controller Model", model_str))
-                .child(info_kv_tile("VID : PID", vid_pid_str))
-                .child(info_kv_tile("MAC Address", mac_str))
-                .child(info_kv_tile("Transport", transport_str))
-                .child(info_kv_tile("Firmware Version", fw_str))
-                .child(info_kv_tile("Firmware Build", fw_date_str))
-                .child(info_kv_tile("Hardware Version", hw_str))
-                .child(info_kv_tile("Battery", batt_str))
-                .child(info_kv_tile("Polling Rate", poll_str))
-                .child(info_kv_tile("Connection Time", conn_dur))
-                .child(info_kv_tile("Idle Time", idle_dur))
-                .child(info_kv_tile("Audio / Mic", audio_str)),
-        );
-
-        let caps = [
-            "Adaptive Triggers",
-            "Haptic Feedback",
-            "Lightbar RGB",
-            "Player Indicator LEDs",
-            "Mic Mute LED",
-            "Touchpad",
-            "Motion IMU",
-            "Dual Rumble Motors",
-        ];
-        let mut caps_grid = div().flex().flex_wrap().gap_2();
-        for cap in caps {
-            caps_grid = caps_grid.child(status_inset_pill(cap, connected));
-        }
-
-        let bt_idle_mins = self.config.bt_idle_disconnect_mins;
-        let selected_bt_mac = self
-            .selected_snapshot()
-            .filter(|s| s.transport == Transport::Bluetooth && s.mac_address != [0; 6])
-            .map(|s| s.mac_address);
-
-        let mut bt_controls = div().flex().items_center();
-
-        if let Some(mac) = selected_bt_mac {
-            bt_controls = bt_controls.child(
-                subtle_button("di-bt-disc-now", "Disconnect Now").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(engine) = &this.engine {
-                            match engine.disconnect_bluetooth_mac(mac) {
-                                Ok(()) => this.set_status_notice(
-                                    "Bluetooth controller disconnected",
-                                    Some(NOTICE_TTL),
-                                ),
-                                Err(e) => this.set_status_notice(
-                                    format!("Bluetooth disconnect failed: {e}"),
-                                    Some(NOTICE_ERROR_TTL),
-                                ),
-                            }
-                            cx.notify();
-                        }
-                    },
-                )),
-            );
-        }
-
-        let bt_power_card = section_card("Bluetooth power")
-            .child(
-                setting_row(
-                    "Bluetooth auto-disconnect",
-                    "Drop Bluetooth after inactivity so the controller powers off",
-                    bt_controls,
-                )
-                .pb_0(),
-            )
-            .child(self.render_slider_row_range(
-                "",
-                if bt_idle_mins == 0 {
-                    "Off".to_owned()
-                } else {
-                    format!("{bt_idle_mins} min")
-                },
-                f32::from(bt_idle_mins.min(BT_IDLE_MAX_MINS)) / f32::from(BT_IDLE_MAX_MINS),
-                "Off",
-                "60 min",
-                if bt_idle_mins == 0 { TEXT_MUTED } else { ACCENT },
-                ActiveSlider::BtIdleMinutes,
-                cx,
-            ));
-
-        let caps_card = section_card("Supported device features").child(caps_grid);
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Device info"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(color(TEXT_MUTED))
-                            .child("Live DualSense firmware, hardware identifiers, and capability status"),
-                    ),
-            )
-            .child(info_card)
-            .child(bt_power_card)
-            .child(caps_card)
-    }
-
-    /// Page 6: My profiles
-    /// Page 7: Settings (app lifecycle, system drivers, and local config — zero duplicated controls)
-    fn render_settings_page(&self, cx: &mut Context<Self>) -> Div {
-        let bg_on = self.config.work_in_background;
-        let start_min_on = self.config.start_minimized;
-        let sep_batt_tray_on = self.config.separate_battery_tray_icon;
-        let startup_on = self.run_at_startup;
-        let all_drivers_ok =
-            self.vigem_available && self.hidhide_available && self.vds_available;
-
-        let hardware_summary = if let Some(s) = self.selected_snapshot() {
-            let model = if s.is_edge {
-                "DualSense Edge"
-            } else {
-                "DualSense"
-            };
-            let tr = match s.transport {
-                Transport::Usb => "USB",
-                Transport::Bluetooth => "BT",
-            };
-            if self.handles.len() > 1 {
-                format!("{} connected · {model} ({tr})", self.handles.len())
-            } else {
-                format!("{model} ({tr})")
-            }
-        } else {
-            "None detected".to_owned()
-        };
-
-        let no_tray_host = cfg!(target_os = "linux") && !native_window::tray_host_available();
-        let startup_card = section_card("Startup & tray")
-            .flex_1()
-            .when(no_tray_host, |card| {
-                card.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(color(WARN_SURFACE))
-                        .border_1()
-                        .border_color(color(WARN_BORDER))
-                        .text_xs()
-                        .text_color(color(WARN))
-                        .child(
-                            "No system tray detected in this session. Closing the window will quit DSMaster instead of hiding to the tray.",
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(setting_row(
-                        "Work in background",
-                        "Keep running in the system tray when closing the window",
-                        toggle_switch("set-bg-sw", bg_on).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.config.work_in_background = !this.config.work_in_background;
-                                if !this.config.work_in_background {
-                                    this.config.start_minimized = false;
-                                }
-                                this.commit_config(cx);
-                            },
-                        )),
-                    ))
-                    .child(setting_row(
-                        "Start minimized",
-                        "Launch silently into the system tray at startup",
-                        toggle_switch("set-min-sw", start_min_on).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.config.start_minimized = !this.config.start_minimized;
-                                if this.config.start_minimized {
-                                    this.config.work_in_background = true;
-                                }
-                                this.commit_config(cx);
-                            },
-                        )),
-                    ))
-                    .child(setting_row(
-                        "Separate battery tray icon",
-                        platform_text::SEPARATE_BATTERY_TRAY_DESC,
-                        toggle_switch("set-sep-batt-tray-sw", sep_batt_tray_on).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.config.separate_battery_tray_icon =
-                                    !this.config.separate_battery_tray_icon;
-                                this.commit_config(cx);
-                            }),
-                        ),
-                    ))
-                    .child(setting_row(
-                        platform_text::RUN_AT_STARTUP_TITLE,
-                        platform_text::RUN_AT_STARTUP_DESC,
-                        toggle_switch("set-startup-sw", startup_on).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let next = !this.run_at_startup;
-                                match set_run_at_startup(next) {
-                                    Ok(()) => {
-                                        this.run_at_startup = next;
-                                        this.clear_status_notice();
-                                    }
-                                    Err(e) => {
-                                        this.set_status_notice(
-                                            format!(
-                                                "{}: {e}",
-                                                platform_text::RUN_AT_STARTUP_ERROR_PREFIX
-                                            ),
-                                            Some(NOTICE_ERROR_TTL),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    )),
-            )
-            .child(
-                div()
-                    .mt_auto()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(
-                        subtle_button("set-hide-tray", "Hide to tray").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.hide_to_tray(window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        danger_button("set-quit", "Quit DSMaster").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.quit_app(cx);
-                            },
-                        )),
-                    ),
-            );
-
-        let active_install = self
-            .driver_install
-            .as_ref()
-            .map(|job| (job.kind, job.phase()));
-        let any_installing = active_install.is_some();
-
-        let driver_row_control = |kind: DriverKind,
-                                  installed: bool,
-                                  btn_id: &'static str|
-         -> Div {
-            if installed {
-                return driver_status_pill(true);
-            }
-            if let Some((active_kind, phase)) = active_install.as_ref()
-                && *active_kind == kind
-            {
-                let label = match phase {
-                    DriverInstallPhase::Downloading => platform_text::DRIVER_PHASE_DOWNLOADING,
-                    DriverInstallPhase::RunningInstaller => platform_text::DRIVER_PHASE_RUNNING,
-                    DriverInstallPhase::Finished(_) => "Finishing…",
-                };
-                return div()
-                    .h(px(28.0))
-                    .px_3()
-                    .rounded(px(6.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT))
-                    .whitespace_nowrap()
-                    .child(label);
-            }
-
-            let mut install_btn = div()
-                .id(btn_id)
-                .h(px(28.0))
-                .px_3()
-                .rounded(px(6.0))
-                .bg(color(if any_installing {
-                    SURFACE_ALT
-                } else {
-                    ACCENT_SOLID
-                }))
-                .border_1()
-                .border_color(color(if any_installing {
-                    BORDER
-                } else {
-                    ACCENT_SOLID
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(if any_installing {
-                    TEXT_MUTED
-                } else {
-                    ACCENT_FG
-                }))
-                .whitespace_nowrap()
-                .child(platform_text::DRIVER_INSTALL_BUTTON);
-
-            if !any_installing {
-                install_btn = install_btn
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(color(ACCENT_SOLID_HOVER))
-                            .border_color(color(ACCENT_SOLID_HOVER))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_driver_install(kind, cx);
-                    }));
-            }
-
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .flex_shrink_0()
-                .child(driver_status_pill(false))
-                .child(install_btn)
-        };
-
-        let drivers_footer = if let Some((kind, phase)) = active_install.as_ref() {
-            let msg = match phase {
-                DriverInstallPhase::Downloading => {
-                    platform_text::driver_footer_downloading(kind.display_name())
-                }
-                DriverInstallPhase::RunningInstaller => {
-                    platform_text::driver_footer_running(kind.display_name())
-                }
-                DriverInstallPhase::Finished(_) => {
-                    format!("Refreshing {} status...", kind.display_name())
-                }
-            };
-            Some(status_info_pill(msg))
-        } else if all_drivers_ok {
-            None
-        } else {
-            Some(status_info_pill(platform_text::DRIVERS_MISSING_HINT))
-        };
-
-        let mut drivers_card = section_card_with_action(
-            platform_text::DRIVERS_CARD_TITLE,
-            subtle_button("set-recheck-drv", "Recheck").on_click(cx.listener(|this, _, _, cx| {
-                this.recheck_drivers();
-                this.sync_tray_state();
-                this.set_status_notice(platform_text::DRIVERS_REFRESHED_NOTICE, Some(NOTICE_TTL));
-                cx.notify();
-            })),
-        )
-        .flex_1()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(setting_row(
-                    platform_text::VIGEM_ROW_TITLE,
-                    platform_text::VIGEM_ROW_DESC,
-                    driver_row_control(DriverKind::VigemBus, self.vigem_available, "drv-inst-vigem"),
-                ))
-                .child(setting_row(
-                    platform_text::HIDHIDE_ROW_TITLE,
-                    platform_text::HIDHIDE_ROW_DESC,
-                    driver_row_control(DriverKind::HidHide, self.hidhide_available, "drv-inst-hidhide"),
-                ))
-                .child(setting_row(
-                    platform_text::VDS_ROW_TITLE,
-                    platform_text::VDS_ROW_DESC,
-                    driver_row_control(DriverKind::UsbipWin2, self.vds_available, "drv-inst-usbip"),
-                ))
-                .child(setting_row(
-                    "Active hardware",
-                    "Controllers currently detected over USB or Bluetooth",
-                    div()
-                        .h(px(28.0))
-                        .px_3()
-                        .rounded(px(6.0))
-                        .bg(color(WELL_BG))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .text_size(px(13.0))
-                        .text_color(color(if self.handles.is_empty() {
-                            TEXT_MUTED
-                        } else {
-                            TEXT_SECONDARY
-                        }))
-                        .child(hardware_summary),
-                )),
-        );
-        if let Some(footer) = drivers_footer {
-            drivers_card = drivers_card.child(
-                div()
-                    .mt_auto()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .child(footer),
-            );
-        }
-
-        let cfg_path_str = config_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| platform_text::CONFIG_PATH_FALLBACK.to_owned());
-
-        let config_card = section_card("Configuration & data")
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_MUTED))
-                    .child("Profiles and app preferences are saved locally in TOML format"),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(color(WELL_BG))
-                    .border_1()
-                    .border_color(color(BORDER))
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_SECONDARY))
-                    .child(cfg_path_str),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                subtle_button("set-open-cfg", "Open config folder").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Err(e) = open_config_dir() {
-                                            this.set_status_notice(
-                                                format!("Failed to open folder: {e}"),
-                                                Some(NOTICE_ERROR_TTL),
-                                            );
-                                            cx.notify();
-                                        }
-                                    }),
-                                ),
-                            )
-                            .child(
-                                subtle_button("set-reload-cfg", "Reload from disk").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.config = load_config();
-                                        this.sync_picker_hsv();
-                                        if let Some(engine) = &this.engine {
-                                            engine.apply_config(&this.config);
-                                            if this.hidhide_available {
-                                                let _ = engine
-                                                    .set_cloak_enabled(this.config.cloak_physical);
-                                            }
-                                        }
-                                        this.sync_tray_state();
-                                        this.set_status_notice(
-                                            "Configuration reloaded",
-                                            Some(NOTICE_TTL),
-                                        );
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        danger_button("set-reset-cfg", "Reset all settings").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.config = AppConfig::default();
-                                this.sync_picker_hsv();
-                                if let Some(engine) = &this.engine {
-                                    engine.apply_config(&this.config);
-                                    if this.hidhide_available {
-                                        let _ = engine.set_cloak_enabled(false);
-                                    }
-                                }
-                                let _ = save_config(&this.config);
-                                this.sync_tray_state();
-                                this.set_status_notice(
-                                    "Settings reset to defaults",
-                                    Some(NOTICE_TTL),
-                                );
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-
-        let checking_updates = self.update_check.is_some();
-        let active_upd_phase = self.update_install_label();
-        let updates_busy = checking_updates || active_upd_phase.is_some();
-
-        let check_btn = if updates_busy {
-            div()
-                .h(px(32.0))
-                .px_3()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(color(BORDER))
-                .bg(color(SURFACE_ALT))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(color(TEXT_MUTED))
-                .whitespace_nowrap()
-                .child(if checking_updates {
-                    "Checking…"
-                } else {
-                    active_upd_phase.unwrap_or("Updating…")
-                })
-                .into_any_element()
-        } else {
-            subtle_button("set-check-updates", "Check now")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_update_check(true, cx);
-                }))
-                .into_any_element()
-        };
-
-        let mut version_badges = div().flex().items_center().gap_2();
-        if let Some(msg) = self.update_status_text.as_ref() {
-            let status_pill = if self.available_update.is_none() && msg.starts_with("Up to date") {
-                status_inset_pill(msg.clone(), true)
-            } else {
-                status_info_pill(msg.clone())
-            };
-            version_badges = version_badges.child(status_pill);
-        }
-        version_badges = version_badges.child(
-            div()
-                .h(px(28.0))
-                .px_3()
-                .rounded(px(6.0))
-                .bg(color(WELL_BG))
-                .border_1()
-                .border_color(color(BORDER))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(color(TEXT_SECONDARY))
-                .child(format!("v{CURRENT_VERSION}")),
-        );
-        if let Some(rel) = self.available_update.as_ref() {
-            version_badges = version_badges.child(
-                div()
-                    .h(px(28.0))
-                    .px_3()
-                    .rounded(px(6.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT))
-                    .child(format!("→ v{}", rel.version)),
-            );
-        }
-
-        let mut updates_card = section_card_with_action("Updates", check_btn).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(setting_row(
-                    "Check for updates on startup",
-                    "Quietly check GitHub Releases for new DSMaster versions",
-                    toggle_switch("set-auto-upd-sw", self.config.auto_check_updates).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.config.auto_check_updates = !this.config.auto_check_updates;
-                            this.commit_config(cx);
-                        }),
-                    ),
-                ))
-                .child(setting_row(
-                    "Installed version",
-                    "Source: GitHub Releases (tassak-dozu/DSMaster)",
-                    version_badges,
-                )),
-        );
-
-        if let Some(rel) = self.available_update.as_ref() {
-            let release_url = rel.release_url.clone();
-            let install_ctl = if let Some(label) = active_upd_phase {
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .rounded(px(8.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT))
-                    .whitespace_nowrap()
-                    .child(label)
-                    .into_any_element()
-            } else {
-                div()
-                    .id("set-install-update")
-                    .h(px(32.0))
-                    .px_3()
-                    .rounded(px(8.0))
-                    .bg(color(ACCENT_SOLID))
-                    .border_1()
-                    .border_color(color(ACCENT_SOLID))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(ACCENT_FG))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(color(ACCENT_SOLID_HOVER))
-                            .border_color(color(ACCENT_SOLID_HOVER))
-                    })
-                    .child("Update & restart")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_update_install(cx);
-                    }))
-                    .into_any_element()
-            };
-
-            updates_card = updates_card.child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        subtle_button("set-release-notes", "Release notes").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Err(err) = open_release_url(&release_url) {
-                                    this.set_status_notice(err, Some(NOTICE_ERROR_TTL));
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                    .child(install_ctl),
-            );
-        }
-
-        let notif_on = self.config.notifications_enabled;
-        let notif_conn_on = self.config.notify_connect_disconnect;
-        let notif_low_on = self.config.notify_low_battery;
-        let custom_popup_on = self.config.custom_popup_notifications;
-        let popup_sound_on = self.config.popup_sound_enabled;
-        let popup_sound_active = custom_popup_on && popup_sound_on;
-        let cur_popup_volume = self.config.popup_volume_percent.min(100);
-        let cur_appearance = self.config.controller_appearance;
-        let cur_popup_scale = self.config.popup_scale_percent.clamp(50, 200);
-
-        let mut appearance_pills = div().flex().flex_wrap().gap_1();
-        for opt in ControllerAppearance::ALL {
-            appearance_pills = appearance_pills.child(
-                pill_button(
-                    SharedString::from(format!("set-appear-{}", opt.label())),
-                    opt.label(),
-                    cur_appearance == opt,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.controller_appearance = opt;
-                    this.commit_config(cx);
-                    let payload = this.sample_toast_payload(false);
-                    this.show_connection_popup(payload, cx);
-                })),
-            );
-        }
-
-        let mut scale_pills = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(subtle_button("set-popup-scale-dec", "−").on_click(cx.listener(
-                |this, _, _, cx| {
-                    let cur = this.config.popup_scale_percent.clamp(50, 200);
-                    this.config.popup_scale_percent = cur.saturating_sub(10).max(50);
-                    this.commit_config(cx);
-                    let payload = this.sample_toast_payload(false);
-                    this.show_connection_popup(payload, cx);
-                },
-            )));
-        for pct in [75u16, 100, 125, 150, 175, 200] {
-            scale_pills = scale_pills.child(
-                pill_button(
-                    SharedString::from(format!("set-popup-scale-{pct}")),
-                    format!("{pct}%"),
-                    cur_popup_scale == pct,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.popup_scale_percent = pct;
-                    this.commit_config(cx);
-                    let payload = this.sample_toast_payload(false);
-                    this.show_connection_popup(payload, cx);
-                })),
-            );
-        }
-        scale_pills = scale_pills.child(subtle_button("set-popup-scale-inc", "+").on_click(
-            cx.listener(|this, _, _, cx| {
-                let cur = this.config.popup_scale_percent.clamp(50, 200);
-                this.config.popup_scale_percent = (cur + 10).min(200);
-                this.commit_config(cx);
-                let payload = this.sample_toast_payload(false);
-                this.show_connection_popup(payload, cx);
-            }),
-        ));
-
-        let power_notif_card = section_card_with_action(
-            "Notifications",
-            subtle_button("set-test-popup", "Test popup").on_click(cx.listener(
-                |this, _, _, cx| {
-                    if this.config.custom_popup_notifications {
-                        let payload = this.sample_toast_payload(this.config.popup_sound_enabled);
-                        this.show_connection_popup(payload, cx);
-                    } else if let Some(tray) = &this.tray {
-                        let sample = this.sample_toast_payload(false);
-                        let model = if sample.is_edge {
-                            "DualSense Edge"
-                        } else {
-                            "DualSense"
-                        };
-                        let body = format_connected_notification_body(
-                            sample.transport,
-                            sample.battery_percent.unwrap_or(85),
-                            sample.battery_status,
-                        );
-                        tray.show_notification(format!("{model} Connected"), body, false);
-                    }
-                },
-            )),
-        )
-            .flex_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(setting_row(
-                        "Desktop notifications",
-                        "Show notifications when controllers connect, disconnect, or run low",
-                        toggle_switch("set-notif-all-sw", notif_on).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.config.notifications_enabled =
-                                    !this.config.notifications_enabled;
-                                this.commit_config(cx);
-                            },
-                        )),
-                    ))
-                    .child(setting_row(
-                        "Custom popup notifications",
-                        platform_text::CUSTOM_POPUP_DESC,
-                        toggle_switch("set-notif-custom-sw", notif_on && custom_popup_on).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.config.custom_popup_notifications =
-                                    !this.config.custom_popup_notifications;
-                                if this.config.custom_popup_notifications {
-                                    this.config.notifications_enabled = true;
-                                }
-                                this.commit_config(cx);
-                            }),
-                        ),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                setting_row(
-                                    "Custom popup sound effect",
-                                    "Play the custom chime when the controller popup appears",
-                                    toggle_switch("set-notif-sound-sw", popup_sound_active)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.popup_sound_enabled =
-                                                !this.config.popup_sound_enabled;
-                                            this.commit_config(cx);
-                                        })),
-                                )
-                                .pb_0(),
-                            )
-                            .child(self.render_slider_row_range(
-                                "",
-                                format!("{cur_popup_volume}%"),
-                                cur_popup_volume as f32 / 100.0,
-                                "0%",
-                                "100%",
-                                if popup_sound_active {
-                                    ACCENT
-                                } else {
-                                    TEXT_MUTED
-                                },
-                                ActiveSlider::PopupVolume,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Custom popup controller artwork"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Auto detects DualSense vs Edge; pick White/Black or override manually"),
-                            )
-                            .child(appearance_pills),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(color(TEXT))
-                                            .child("Custom popup size"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_MUTED))
-                                            .child(format!("{cur_popup_scale}%")),
-                                    ),
-                            )
-                            .child(scale_pills),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .child(setting_row(
-                                "Connect & disconnect alerts",
-                                "Notify when a DualSense connects or disconnects",
-                                toggle_switch("set-notif-conn-sw", notif_on && notif_conn_on)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.notify_connect_disconnect =
-                                            !this.config.notify_connect_disconnect;
-                                        if this.config.notify_connect_disconnect {
-                                            this.config.notifications_enabled = true;
-                                        }
-                                        this.commit_config(cx);
-                                    })),
-                            )),
-                    )
-                    .child(setting_row(
-                        "Low battery alerts",
-                        "Warn when battery drops to your low-battery threshold",
-                        toggle_switch("set-notif-low-sw", notif_on && notif_low_on).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.config.notify_low_battery = !this.config.notify_low_battery;
-                                if this.config.notify_low_battery {
-                                    this.config.notifications_enabled = true;
-                                }
-                                this.commit_config(cx);
-                            }),
-                        ),
-                    )),
-            );
-
-        let dsu_on = self.config.dsu_enabled;
-        let dsx_on = self.config.dsx_udp_enabled;
-        let dsu_status = self
-            .engine
-            .as_ref()
-            .map(Engine::dsu_status)
-            .unwrap_or_default();
-        let dsx_status = self
-            .engine
-            .as_ref()
-            .map(Engine::dsx_udp_status)
-            .unwrap_or_default();
-
-        let dsu_status_text = if !dsu_on {
-            "Off".to_owned()
-        } else if let Some(err) = dsu_status.last_error.as_ref() {
-            err.clone()
-        } else if dsu_status.running {
-            format!(
-                "Listening 127.0.0.1:{} · {} client{}",
-                dsu_status.port,
-                dsu_status.subscriber_count,
-                if dsu_status.subscriber_count == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            )
-        } else {
-            format!("Starting on :{}", self.config.dsu_port)
-        };
-
-        let dsx_status_text = if !dsx_on {
-            "Off".to_owned()
-        } else if let Some(err) = dsx_status.last_error.as_ref() {
-            err.clone()
-        } else if dsx_status.running {
-            let state_label = if dsx_status.override_active {
-                "Mod override active"
-            } else {
-                "Waiting for mods"
-            };
-            format!(
-                "Listening 127.0.0.1:{} · {state_label} ({} pkts)",
-                dsx_status.port, dsx_status.packets_received
-            )
-        } else {
-            format!("Starting on :{}", self.config.dsx_udp_port)
-        };
-
-        let mut integrations_card = section_card("Integrations (CemuHook & DSX Mods)")
-            .flex_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(setting_row(
-                        "CemuHook / DSU server",
-                        "Stream calibrated gyro, accel & touchpad to emulators (Cemu, Dolphin, Ryujinx, RPCS3)",
-                        toggle_switch("set-dsu-sw", dsu_on).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.config.dsu_enabled = !this.config.dsu_enabled;
-                                this.commit_config(cx);
-                            },
-                        )),
-                    ))
-                    .child(if dsu_on && dsu_status.running && dsu_status.last_error.is_none() {
-                        status_inset_pill(dsu_status_text, true)
-                    } else {
-                        status_info_pill(dsu_status_text)
-                    })
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .child(setting_row(
-                                "DSX UDP mod server",
-                                "Listen on DSX's UDP port (6969) so game mods can drive adaptive triggers & LEDs",
-                                toggle_switch("set-dsx-udp-sw", dsx_on).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.config.dsx_udp_enabled = !this.config.dsx_udp_enabled;
-                                        this.commit_config(cx);
-                                    },
-                                )),
-                            )),
-                    )
-                    .child(if dsx_on && dsx_status.running && dsx_status.last_error.is_none() {
-                        status_inset_pill(dsx_status_text, true)
-                    } else {
-                        status_info_pill(dsx_status_text)
-                    }),
-            );
-
-        if dsx_on && dsx_status.override_active {
-            integrations_card = integrations_card.child(
-                div()
-                    .mt_auto()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        subtle_button("set-dsx-reset", "Reset mod override").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(engine) = &this.engine {
-                                    engine.clear_dsx_override();
-                                }
-                                this.set_status_notice(
-                                    "Cleared DSX mod override",
-                                    Some(NOTICE_TTL),
-                                );
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(color(TEXT_MUTED))
-                            .child(
-                                platform_text::SETTINGS_SUBTITLE,
-                            ),
-                    ),
-            )
-            .child(self.render_settings_tabs(!all_drivers_ok, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(match self.settings_tab {
-                        SettingsTab::General => {
-                            vec![startup_card.into_any_element(), power_notif_card.into_any_element()]
-                        }
-                        SettingsTab::Drivers => vec![drivers_card.into_any_element()],
-                        SettingsTab::Integrations => vec![integrations_card.into_any_element()],
-                        SettingsTab::Updates => {
-                            vec![updates_card.into_any_element(), config_card.into_any_element()]
-                        }
-                    })
-                    // Each tab's cards ease in when it is picked.
-                    .with_animation(
-                        ("settings-tab-in", self.settings_tab as usize),
-                        Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                        |el, t| el.opacity(t).relative().top(px(6.0 * (1.0 - t))),
-                    ),
-            )
-    }
-
-    /// Underlined tab strip for the Settings page; `drivers_attention` puts a warning dot on
-    /// Drivers.
-    fn render_settings_tabs(&self, drivers_attention: bool, cx: &mut Context<Self>) -> Div {
-        let mut strip = div().flex().gap_5().border_b_1().border_color(color(BORDER));
-        for tab in SettingsTab::ALL {
-            let on = self.settings_tab == tab;
-            strip = strip.child(
-                div()
-                    .id(("settings-tab", tab as usize))
-                    .h(px(36.0))
-                    // Overlap the strip's hairline so the active underline replaces it.
-                    .mb(px(-1.0))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .border_b_2()
-                    .border_color(color(if on { TEXT } else { 0x00000000 }))
-                    .text_size(px(14.0))
-                    .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(color(if on { TEXT } else { TEXT_SECONDARY }))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(color(TEXT)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_tab = tab;
-                        cx.notify();
-                    }))
-                    .child(tab.label())
-                    .when(tab == SettingsTab::Drivers && drivers_attention, |d| {
-                        d.child(div().size(px(6.0)).rounded_full().bg(color(WARN)))
-                    }),
-            );
-        }
-        strip
-    }
 }
 
 impl Drop for DsMasterView {
@@ -9224,6 +3482,13 @@ impl Drop for DsMasterView {
 
 impl Render for DsMasterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        MotionPrefs::set_reduced(cx, self.config.reduce_motion);
+        FocusGate::set_capturing(
+            cx,
+            self.recording_hotkey.is_some() || self.capturing_turbo_button.is_some(),
+        );
+        let reduced_motion = self.config.reduce_motion;
         let mut ui_perf = crate::perf::ui_render_scope();
         self.window_active = window.is_window_active();
         self.sync_from_engine();
@@ -9231,17 +3496,33 @@ impl Render for DsMasterView {
 
         // Page-switch transition: remember where we came from and when; every frame derives
         // its animation state from the elapsed time.
-        if self.page != self.shown_page {
-            self.page_transition = Some((self.shown_page, Instant::now()));
+        let to_stage = if self.page == ActivePage::MotionRemap
+            && self.motion_tab == MotionRemapTab::ButtonRemap
+        {
+            StageKind::None
+        } else {
+            self.page.stage_kind()
+        };
+        if self.page != self.shown_page || to_stage != self.shown_stage_kind {
+            if !reduced_motion {
+                self.page_transition = Some((self.shown_page, self.shown_stage_kind, Instant::now()));
+            }
+            if self.page != self.shown_page {
+                self.page_enter_gen = self.page_enter_gen.wrapping_add(1);
+                self.capturing_turbo_button = None;
+            }
             self.shown_page = self.page;
-            self.open_turbo_dropdown = false;
-            self.capturing_turbo_button = None;
+            self.shown_stage_kind = to_stage;
         }
-        let transition = self.page_transition.and_then(|(from, at)| {
-            let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
-            let total = transition_ms(from.stage_kind(), self.page.stage_kind());
-            (elapsed_ms < total).then_some((from, elapsed_ms))
-        });
+        let transition = if reduced_motion {
+            None
+        } else {
+            self.page_transition.and_then(|(from_page, from_stage, at)| {
+                let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
+                let total = transition_ms(from_stage, to_stage);
+                (elapsed_ms < total).then_some((from_page, from_stage, elapsed_ms))
+            })
+        };
         if transition.is_none() {
             self.page_transition = None;
         }
@@ -9272,7 +3553,49 @@ impl Render for DsMasterView {
             ActivePage::Settings => self.render_settings_page(cx),
         };
 
-        let mut canvas_inner = div()
+        let mut content_column = div()
+            .w_full()
+            .max_w(px(1160.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .flex_shrink_0();
+
+        if let Some(banner) = self.render_update_banner(cx) {
+            content_column = content_column.child(banner);
+        }
+        if let Some(banner) = self.render_setup_banner(cx) {
+            content_column = content_column.child(banner);
+        }
+        if let Some(banner) = self.render_dsx_import_banner(cx) {
+            content_column = content_column.child(banner);
+        }
+
+        if to_stage != StageKind::None {
+            let (from_page, from_stage, elapsed_ms) =
+                transition.unwrap_or((self.page, to_stage, 0.0));
+            let frame = stage_frame(from_stage, to_stage, elapsed_ms);
+            // While morphing into the 3D stage the 2D layer is the outgoing page's drawing.
+            let flat_page = if to_stage == StageKind::Orbit {
+                from_page
+            } else {
+                self.page
+            };
+            content_column = content_column.child(self.render_stage_slot(frame, flat_page, cx));
+        }
+
+        let page_content = page_content.w_full().flex_shrink_0();
+        let page_content = match transition {
+            Some((_, _, elapsed_ms)) => {
+                let (opacity, dy) = page_content_frame(elapsed_ms);
+                page_content.relative().top(px(dy)).opacity(opacity)
+            }
+            None => page_content,
+        };
+        content_column = content_column.child(page_content);
+
+        let canvas_inner = div()
             .id("main-scroll")
             .track_scroll(&self.main_scroll)
             .flex()
@@ -9282,43 +3605,7 @@ impl Render for DsMasterView {
             .overflow_y_scroll()
             .px_6()
             .py_4()
-            .gap_4();
-
-        if self.page != ActivePage::Settings {
-            canvas_inner = canvas_inner.child(self.render_top_profile_bar(cx));
-        }
-
-        if let Some(banner) = self.render_update_banner(cx) {
-            canvas_inner = canvas_inner.child(banner);
-        }
-        if let Some(banner) = self.render_setup_banner(cx) {
-            canvas_inner = canvas_inner.child(banner);
-        }
-        if let Some(banner) = self.render_dsx_import_banner(cx) {
-            canvas_inner = canvas_inner.child(banner);
-        }
-
-        let to_stage = self.page.stage_kind();
-        if to_stage != StageKind::None {
-            let (from_page, elapsed_ms) = transition.unwrap_or((self.page, 0.0));
-            let frame = stage_frame(from_page.stage_kind(), to_stage, elapsed_ms);
-            // While morphing into the 3D stage the 2D layer is the outgoing page's drawing.
-            let flat_page = if to_stage == StageKind::Orbit {
-                from_page
-            } else {
-                self.page
-            };
-            canvas_inner = canvas_inner.child(self.render_stage_slot(frame, flat_page, cx));
-        }
-
-        let page_content = match transition {
-            Some((_, elapsed_ms)) => {
-                let (opacity, dy) = page_content_frame(elapsed_ms);
-                page_content.relative().top(px(dy)).opacity(opacity)
-            }
-            None => page_content,
-        };
-        canvas_inner = canvas_inner.child(page_content);
+            .child(content_column);
 
         // Subtle palette-themed vertical scrollbar overlay (visible only when content overflows viewport)
         let scroll_for_bar = self.main_scroll.clone();
@@ -9364,12 +3651,46 @@ impl Render for DsMasterView {
                             }
                         };
 
-                        paint_capsule(window, track_x, track_y, track_w, track_h, color_alpha(WELL_BG, 0x99));
-                        paint_capsule(window, track_x, thumb_y, track_w, thumb_h, color(BORDER_STRONG));
+                        let track_col = if theme.is_dark {
+                            color_alpha(theme.gray_100, 0x99)
+                        } else {
+                            color_alpha(theme.gray_200, 0x88)
+                        };
+                        let thumb_col = if theme.is_dark {
+                            color(theme.border_field)
+                        } else {
+                            color_alpha(theme.gray_500, 0xCC)
+                        };
+                        paint_capsule(window, track_x, track_y, track_w, track_h, track_col);
+                        paint_capsule(window, track_x, thumb_y, track_w, thumb_h, thumb_col);
                     },
                 )
                 .size_full(),
             );
+
+        let scroll_viewport = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(canvas_inner)
+            .child(scrollbar_overlay);
+
+        let main_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(color(theme.bg_canvas))
+            .when(frame.round_bottom_right(), |d| {
+                d.rounded_br(frame.inner_radius())
+            })
+            .child(self.render_workspace_toolbar_slot(window, cx))
+            .child(scroll_viewport)
+            .child(self.render_status_bar(frame, cx));
 
         // Clicks focus the app here, below the title bar: a focusable element claims every
         // press over it, which would swallow the native caption buttons and window drag.
@@ -9381,28 +3702,14 @@ impl Render for DsMasterView {
             .min_h(px(0.0))
             .w_full()
             .child(
-                self.render_sidebar(cx)
+                self.render_sidebar(window, cx)
                     .when(frame.round_bottom_left(), |d| {
                         d.rounded_bl(frame.inner_radius())
                     }),
             )
-            .child(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .bg(color(CANVAS_BG))
-                .when(frame.round_bottom_right(), |d| {
-                    d.rounded_br(frame.inner_radius())
-                })
-                .child(canvas_inner)
-                .child(scrollbar_overlay),
-        );
+            .child(main_column);
 
-        let mut root = div()
+        let root = div()
             .relative()
             .flex()
             .flex_col()
@@ -9410,8 +3717,8 @@ impl Render for DsMasterView {
             .font_family(FONT_SANS)
             // Under client-side decorations the rounded children paint the background, so the
             // square root background must not show through the rounded corners.
-            .when(!frame.client, |d| d.bg(color(CANVAS_BG)))
-            .text_color(color(TEXT))
+            .when(!frame.client, |d| d.bg(color(theme.bg_canvas)))
+            .text_color(color(theme.text_primary))
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((slider, origin_x, width)) = this.active_slider {
@@ -9444,250 +3751,10 @@ impl Render for DsMasterView {
                 }),
             )
             .child(titlebar)
-            .child(workspace_row);
+            .child(workspace_row)
+            .children(self.render_floating_toast(cx));
 
-        if self.page == ActivePage::QuickSettings
-            && let Some(side) = self.open_trigger_dropdown
-        {
-            let slot = match side {
-                TriggerDropdown::Left => 0,
-                TriggerDropdown::Right => 1,
-            };
-            let anchor = self.trigger_dropdown_bounds.borrow()[slot];
-            let vp = window.viewport_size();
-            // The menu is positioned relative to `root`, which sits inside the client-side
-            // decoration inset on Linux; convert window coordinates into root coordinates.
-            let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
-            let menu_w = f32::from(anchor.size.width).max(232.0);
-            const MENU_EST_H: f32 = 196.0;
-            let anchor_x = f32::from(anchor.origin.x) - f32::from(inset_l);
-            let anchor_y = f32::from(anchor.origin.y) - f32::from(inset_t);
-            let anchor_h = f32::from(anchor.size.height);
-            let vp_w = f32::from(vp.width) - f32::from(inset_l) - f32::from(inset_r);
-            let vp_h = f32::from(vp.height) - f32::from(inset_t) - f32::from(inset_b);
-            let left = anchor_x.min((vp_w - menu_w - 12.0).max(8.0)).max(8.0);
-            let top = if anchor_y + anchor_h + 6.0 + MENU_EST_H <= vp_h - 8.0 {
-                anchor_y + anchor_h + 6.0
-            } else {
-                (anchor_y - MENU_EST_H - 6.0).max(8.0)
-            };
-
-            let profile = self.config.settings_for(self.edit_mac());
-            let current_preset = match side {
-                TriggerDropdown::Left => profile.left_trigger_preset,
-                TriggerDropdown::Right => profile.right_trigger_preset,
-            };
-            let override_on = profile.override_triggers;
-
-            let mut menu = div()
-                .id("qs-trig-dd-menu")
-                .occlude()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(menu_w))
-                .p_2()
-                .rounded(px(10.0))
-                .bg(color(RAIL_BG))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .shadow(overlay_shadow())
-                .flex()
-                .flex_col()
-                .gap_1();
-
-            for pair in TriggerPreset::ALL.chunks(2) {
-                let mut row = div().w_full().flex().gap_1();
-                for &preset in pair {
-                    let selected = current_preset == preset;
-                    let active = override_on && selected;
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "qs-dd-{slot}-{}",
-                                preset.label()
-                            )))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(30.0))
-                            .px_2()
-                            .rounded(px(6.0))
-                            .bg(color(if active {
-                                SURFACE_HOVER
-                            } else if selected {
-                                SURFACE_ALT
-                            } else {
-                                WELL_BG
-                            }))
-                            .border_1()
-                            .border_color(color(if active {
-                                ACCENT
-                            } else if selected {
-                                BORDER_STRONG
-                            } else {
-                                BORDER
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(color(if active { TEXT } else { TEXT_SECONDARY }))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(move |st| {
-                                st.bg(color(SURFACE_HOVER))
-                                    .border_color(color(if active { ACCENT } else { BORDER_STRONG }))
-                                    .text_color(color(TEXT))
-                            })
-                            .tooltip(text_tooltip(trigger_preset_desc(preset)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let st = this.config.settings_mut_for(this.edit_mac());
-                                st.override_triggers = true;
-                                match side {
-                                    TriggerDropdown::Left => st.left_trigger_preset = preset,
-                                    TriggerDropdown::Right => st.right_trigger_preset = preset,
-                                }
-                                this.open_trigger_dropdown = None;
-                                this.commit_config(cx);
-                            }))
-                            .child(preset.label()),
-                    );
-                }
-                menu = menu.child(row);
-            }
-
-            root = root
-                .child(
-                    div()
-                        .id("qs-trig-dd-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_trigger_dropdown = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                            this.open_trigger_dropdown = None;
-                            cx.notify();
-                        })),
-                )
-                .child(menu);
-        }
-
-        if self.page == ActivePage::MotionRemap && self.open_turbo_dropdown {
-            let anchor = *self.turbo_dropdown_bounds.borrow();
-            let vp = window.viewport_size();
-            let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
-            let menu_w = f32::from(anchor.size.width).max(220.0);
-            const MENU_EST_H: f32 = 256.0;
-            let anchor_x = f32::from(anchor.origin.x) - f32::from(inset_l);
-            let anchor_y = f32::from(anchor.origin.y) - f32::from(inset_t);
-            let anchor_h = f32::from(anchor.size.height);
-            let vp_w = f32::from(vp.width) - f32::from(inset_l) - f32::from(inset_r);
-            let vp_h = f32::from(vp.height) - f32::from(inset_t) - f32::from(inset_b);
-            let left = anchor_x.min((vp_w - menu_w - 12.0).max(8.0)).max(8.0);
-            let top = if anchor_y + anchor_h + 6.0 + MENU_EST_H <= vp_h - 8.0 {
-                anchor_y + anchor_h + 6.0
-            } else {
-                (anchor_y - MENU_EST_H - 6.0).max(8.0)
-            };
-
-            let current_target = self.config.settings_for(self.edit_mac()).turbo.target;
-
-            let mut menu = div()
-                .id("mr-tb-dd-menu")
-                .occlude()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(menu_w))
-                .p_2()
-                .rounded(px(10.0))
-                .bg(color(RAIL_BG))
-                .border_1()
-                .border_color(color(BORDER_STRONG))
-                .shadow(overlay_shadow())
-                .flex()
-                .flex_col()
-                .gap_1();
-
-            for pair in RemappableButton::TURBO_TARGETS.chunks(2) {
-                let mut row = div().w_full().flex().gap_1();
-                for &tgt in pair {
-                    let selected = current_target == tgt;
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("mr-tb-opt-{}", tgt.label())))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(30.0))
-                            .px_2()
-                            .rounded(px(6.0))
-                            .bg(color(if selected { SURFACE_HOVER } else { WELL_BG }))
-                            .border_1()
-                            .border_color(color(if selected { ACCENT } else { BORDER }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(move |st| {
-                                st.bg(color(SURFACE_HOVER))
-                                    .border_color(color(if selected {
-                                        ACCENT
-                                    } else {
-                                        BORDER_STRONG
-                                    }))
-                                    .text_color(color(TEXT))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.config.settings_mut_for(this.edit_mac()).turbo.target = tgt;
-                                this.open_turbo_dropdown = false;
-                                this.commit_config(cx);
-                            }))
-                            .child(tgt.label()),
-                    );
-                }
-                menu = menu.child(row);
-            }
-
-            root = root
-                .child(
-                    div()
-                        .id("mr-tb-dd-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_turbo_dropdown = false;
-                                cx.notify();
-                            }),
-                        )
-                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                            this.open_turbo_dropdown = false;
-                            cx.notify();
-                        })),
-                )
-                .child(menu);
-        }
-
-        window_chrome::decorate(root, frame, window)
+        window_chrome::decorate(root, frame, &theme, window)
     }
 }
 
@@ -9838,12 +3905,12 @@ mod tests {
         let d1 = build_visible_digest(ActivePage::Sticks, 0, false, &[base], None);
         assert_eq!(d0, d1);
 
-        // Changing connected_secs/idle_secs does NOT dirty Sticks, Triggers, Lighting, or Audio,
-        // but DOES dirty QuickSettings and DeviceInfo.
-        let mut ticked = base;
-        ticked.connected_secs = 43;
-        ticked.idle_secs = 4;
+        // Changing idle_secs alone does NOT dirty pages that don't show idle time,
+        // but DOES dirty DeviceInfo.
+        let mut idled = base;
+        idled.idle_secs = 4;
         for quiet_page in [
+            ActivePage::QuickSettings,
             ActivePage::Sticks,
             ActivePage::Triggers,
             ActivePage::Audio,
@@ -9852,18 +3919,30 @@ mod tests {
         ] {
             assert_eq!(
                 build_visible_digest(quiet_page, 0, false, &[base], None),
-                build_visible_digest(quiet_page, 0, false, &[ticked], None),
-                "page {quiet_page:?} should ignore timer ticks"
+                build_visible_digest(quiet_page, 0, false, &[idled], None),
+                "page {quiet_page:?} should ignore idle_secs ticks"
             );
         }
         assert_ne!(
-            build_visible_digest(ActivePage::QuickSettings, 0, false, &[base], None),
-            build_visible_digest(ActivePage::QuickSettings, 0, false, &[ticked], None),
-        );
-        assert_ne!(
             build_visible_digest(ActivePage::DeviceInfo, 0, false, &[base], None),
-            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[ticked], None),
+            build_visible_digest(ActivePage::DeviceInfo, 0, false, &[idled], None),
         );
+
+        // Changing connected_secs updates the pinned bottom status bar on every page.
+        let mut ticked = base;
+        ticked.connected_secs = 43;
+        for page in [
+            ActivePage::QuickSettings,
+            ActivePage::Sticks,
+            ActivePage::Settings,
+            ActivePage::DeviceInfo,
+        ] {
+            assert_ne!(
+                build_visible_digest(page, 0, false, &[base], None),
+                build_visible_digest(page, 0, false, &[ticked], None),
+                "page {page:?} should reflect status bar session tick"
+            );
+        }
 
         // Moving a stick dirties controller stage pages, not DeviceInfo.
         let mut moved = base;
@@ -9902,5 +3981,40 @@ mod tests {
             build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(0)),
             build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(12)),
         );
+    }
+
+    #[test]
+    fn global_shortcuts_cover_every_page_and_slider_defaults_stay_normalized() {
+        assert_eq!(shortcut_page_for_key("1"), Some(ActivePage::QuickSettings));
+        assert_eq!(shortcut_page_for_key("7"), Some(ActivePage::DeviceInfo));
+        assert_eq!(shortcut_page_for_key("p"), Some(ActivePage::Profiles));
+        assert_eq!(shortcut_page_for_key(","), Some(ActivePage::Settings));
+        assert_eq!(shortcut_page_for_key("x"), None);
+
+        for slider in [
+            ActiveSlider::LeftInner,
+            ActiveSlider::LeftOuter,
+            ActiveSlider::LeftAnti,
+            ActiveSlider::Trigger,
+            ActiveSlider::RumbleStrength,
+            ActiveSlider::LightbarBrightness,
+            ActiveSlider::GyroDeadzone,
+            ActiveSlider::CustomLeftStart,
+            ActiveSlider::CustomLeftEnd,
+            ActiveSlider::CustomLeftForce,
+            ActiveSlider::CustomLeftFreq,
+            ActiveSlider::BtSpeakerVolume,
+            ActiveSlider::BtHapticsGain,
+            ActiveSlider::BtMicGain,
+            ActiveSlider::PopupVolume,
+            ActiveSlider::BtIdleMinutes,
+        ] {
+            let r = slider.default_ratio().expect("slider must have default ratio");
+            assert!(
+                (0.0..=1.0).contains(&r),
+                "default ratio for {slider:?} out of bounds: {r}"
+            );
+        }
+        assert_eq!(ActiveSlider::HueBar.default_ratio(), None);
     }
 }
