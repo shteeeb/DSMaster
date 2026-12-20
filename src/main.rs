@@ -162,10 +162,14 @@ fn main() {
 
     Application::new().run(move |cx: &mut App| {
         let _ = cx.text_system().add_fonts(vec![
-            Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-400.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-500.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-600.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-700.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/SourceSans3-400.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/SourceSans3-500.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/SourceSans3-600.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/SourceSans3-700.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-400.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-500.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-600.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-700.ttf").as_slice()),
         ]);
 
         let engine_res = engine_opt

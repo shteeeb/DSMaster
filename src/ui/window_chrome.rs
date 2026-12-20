@@ -13,7 +13,7 @@ use gpui::{
     ResizeEdge, Size, Tiling, Window, black, canvas, div, point, prelude::*, px, transparent_black,
 };
 
-use super::theme::{BORDER_STRONG, color};
+use super::theme::{Theme, color};
 
 /// Width of the transparent shadow inset around the window (also the resize grab area).
 const SHADOW_SIZE: Pixels = px(10.0);
@@ -84,6 +84,7 @@ impl WindowFrame {
 
     /// Distance from each window edge to the content (shadow inset + border), as
     /// `(top, right, bottom, left)`.
+    #[allow(dead_code)]
     pub fn content_insets(&self) -> (Pixels, Pixels, Pixels, Pixels) {
         if !self.client {
             return (px(0.0), px(0.0), px(0.0), px(0.0));
@@ -158,7 +159,7 @@ fn resize_cursor(edge: ResizeEdge) -> CursorStyle {
 
 /// Wraps the window content in client-side decorations when [`WindowFrame::client`] is set;
 /// otherwise returns the content unchanged.
-pub fn decorate(content: Div, frame: WindowFrame, window: &mut Window) -> AnyElement {
+pub fn decorate(content: Div, frame: WindowFrame, theme: &Theme, window: &mut Window) -> AnyElement {
     if !frame.client {
         if !NATIVE_CAPTION_HIT_TEST {
             // Server-side decorations (or a fallback after a compositor restart): no inset.
@@ -177,7 +178,7 @@ pub fn decorate(content: Div, frame: WindowFrame, window: &mut Window) -> AnyEle
         .flex()
         .flex_col()
         .overflow_hidden()
-        .border_color(color(BORDER_STRONG))
+        .border_color(color(theme.border_field))
         .when(frame.round_top_left(), |d| d.rounded_tl(radius))
         .when(frame.round_top_right(), |d| d.rounded_tr(radius))
         .when(frame.round_bottom_left(), |d| d.rounded_bl(radius))

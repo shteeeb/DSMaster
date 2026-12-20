@@ -1113,6 +1113,7 @@ mod tests {
             play_sound: false,
             sound_volume_percent: 100,
             scale_percent: 100,
+            palette: crate::ui::toast::ToastPalette::from_theme(&crate::ui::theme::Theme::dark()),
         }
     }
 

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::engine::profiles_store::ControllerAppearance;
 use crate::protocol::{BatteryStatus, Transport};
+use crate::ui::theme::Theme;
 
 // OS presentation of the rendered banner + chime playback (layered window + PlaySound on
 // Windows; see `toast/sys_linux.rs` for Linux).
@@ -15,8 +16,8 @@ const SVG_DUALSENSE_BLACK: &str = include_str!("../../assets/toast_svgs/dualsens
 const SVG_EDGE_WHITE: &str = include_str!("../../assets/toast_svgs/edge white.svg");
 const SVG_EDGE_BLACK: &str = include_str!("../../assets/toast_svgs/edge black.svg");
 const NOTIFY_WAV_BYTES: &[u8] = include_bytes!("../../assets/notify.wav");
-const FONT_DMSANS_500: &[u8] = include_bytes!("../../assets/fonts/DMSans-500.ttf");
-const FONT_DMSANS_600: &[u8] = include_bytes!("../../assets/fonts/DMSans-600.ttf");
+const FONT_SOURCESANS_500: &[u8] = include_bytes!("../../assets/fonts/SourceSans3-500.ttf");
+const FONT_SOURCESANS_600: &[u8] = include_bytes!("../../assets/fonts/SourceSans3-600.ttf");
 
 const CANVAS_W: f32 = 442.0;
 const CANVAS_H: f32 = 96.0;
@@ -100,6 +101,51 @@ pub enum ToastKind {
     LowBattery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastPalette {
+    pub is_dark: bool,
+    pub bg_top: u32,
+    pub bg_bot: u32,
+    pub title: u32,
+    pub muted: u32,
+    pub batt_well: u32,
+    pub batt_high: u32,
+    pub positive: u32,
+    pub notice: u32,
+    pub negative: u32,
+    pub border: u32,
+}
+
+impl ToastPalette {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            is_dark: theme.is_dark,
+            bg_top: if theme.is_dark {
+                theme.bg_panel
+            } else {
+                theme.gray_25
+            },
+            bg_bot: theme.bg_canvas,
+            title: theme.text_heading,
+            muted: theme.text_secondary,
+            batt_well: if theme.is_dark {
+                theme.gray_25
+            } else {
+                theme.gray_200
+            },
+            batt_high: theme.text_primary,
+            positive: theme.positive,
+            notice: theme.notice,
+            negative: theme.negative,
+            border: if theme.is_dark {
+                theme.gray_400
+            } else {
+                theme.border_divider
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastPayload {
     pub is_edge: bool,
@@ -116,6 +162,8 @@ pub struct ToastPayload {
     pub sound_volume_percent: u8,
     /// Visual scale percentage (50..=200, default 100).
     pub scale_percent: u16,
+    /// Surface & status colors matching the active DSMaster palette.
+    pub palette: ToastPalette,
 }
 
 #[cfg(windows)]
@@ -183,8 +231,8 @@ fn select_svg_template(appearance: ControllerAppearance, detected_is_edge: bool)
 
 fn build_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     let mut db = resvg::usvg::fontdb::Database::new();
-    db.load_font_data(FONT_DMSANS_500.to_vec());
-    db.load_font_data(FONT_DMSANS_600.to_vec());
+    db.load_font_data(FONT_SOURCESANS_500.to_vec());
+    db.load_font_data(FONT_SOURCESANS_600.to_vec());
     Arc::new(db)
 }
 
@@ -196,19 +244,39 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
         "DualSense"
     };
 
+    // Surface & status tokens derived from the active DSMaster palette.
+    let p = payload.palette;
+    let bg_top = format!("#{:06X}", p.bg_top);
+    let bg_bot = format!("#{:06X}", p.bg_bot);
+    let title_col = format!("#{:06X}", p.title);
+    let muted_col = format!("#{:06X}", p.muted);
+    let batt_well = format!("#{:06X}", p.batt_well);
+    let batt_stroke = format!("#{:06X}", p.muted);
+    let batt_high_fill = format!("#{:06X}", p.batt_high);
+    let batt_pos_fill = format!("#{:06X}", p.positive);
+    let batt_warn_fill = format!("#{:06X}", p.notice);
+    let batt_neg_fill = format!("#{:06X}", p.negative);
+    let low_sub_col = format!("#{:06X}", p.negative);
+    let neutral_border = format!("#{:06X}", p.border);
+    let (shadow_op, divider_col, divider_op, neutral_border_op, neg_border_op) = if p.is_dark {
+        ("0.46", "#FFFFFF", "0.18", "0.95", "0.52")
+    } else {
+        ("0.22", "#151821", "0.14", "1.0", "0.65")
+    };
+
     let (pill_stroke, pill_stroke_opacity, text_block, battery_block) = match payload.kind {
         ToastKind::Connected => {
             let title = format!("{model_name} Connected");
             let charging = matches!(payload.battery_status, BatteryStatus::Charging);
             let pct = payload.battery_percent.unwrap_or(0).min(100);
             let fill_color = if charging {
-                "#34d399"
+                batt_pos_fill.as_str()
             } else if pct > 40 {
-                "#e2e8f0"
+                batt_high_fill.as_str()
             } else if pct > 20 {
-                "#fbbf24"
+                batt_warn_fill.as_str()
             } else {
-                "#f87171"
+                batt_neg_fill.as_str()
             };
             let fill_w = (pct as f32 / 100.0 * 24.0).clamp(0.0, 24.0);
             let pct_label = match payload.battery_status {
@@ -218,44 +286,46 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
                 _ => String::new(),
             };
             let bolt = if charging {
-                r##"<path d="M 392,32 L 388,38 L 391.5,38 L 390,43 L 394.5,37 L 391,37 Z" fill="#34d399" />"##
+                format!(
+                    r##"<path d="M 392,32 L 388,38 L 391.5,38 L 390,43 L 394.5,37 L 391,37 Z" fill="{batt_pos_fill}" />"##
+                )
             } else {
-                ""
+                String::new()
             };
             let pct_svg = if pct_label.is_empty() {
                 String::new()
             } else {
                 format!(
-                    r##"<text x="391" y="62" text-anchor="middle" font-family="DM Sans" font-weight="500" font-size="11.5" fill="#c8d0dc">{pct_label}</text>"##
+                    r##"<text x="391" y="62" text-anchor="middle" font-family="Source Sans 3" font-weight="500" font-size="11.5" fill="{muted_col}">{pct_label}</text>"##
                 )
             };
             let text_svg = format!(
                 r##"
-            <text x="118" y="54" font-family="DM Sans" font-weight="600" font-size="17" fill="#f1f5f9">{title}</text>
+            <text x="118" y="54" font-family="Source Sans 3" font-weight="600" font-size="17" fill="{title_col}">{title}</text>
             "##
             );
             let batt_svg = format!(
                 r##"
             <g>
-              <line x1="358" y1="26" x2="358" y2="70" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.2" />
-              <rect x="375" y="31" width="30" height="15" rx="3.5" fill="#0b0d11" stroke="#b8c0ce" stroke-opacity="0.85" stroke-width="1.4" />
+              <line x1="358" y1="26" x2="358" y2="70" stroke="{divider_col}" stroke-opacity="{divider_op}" stroke-width="1.2" />
+              <rect x="375" y="31" width="30" height="15" rx="3.5" fill="{batt_well}" stroke="{batt_stroke}" stroke-opacity="0.85" stroke-width="1.4" />
               <rect x="378" y="34" width="{fill_w:.1}" height="9" rx="1.5" fill="{fill_color}" />
-              <rect x="406" y="35.5" width="2.8" height="6" rx="1.2" fill="#b8c0ce" fill-opacity="0.85" />
+              <rect x="406" y="35.5" width="2.8" height="6" rx="1.2" fill="{batt_stroke}" fill-opacity="0.85" />
               {bolt}
               {pct_svg}
             </g>
             "##
             );
-            ("#ffffff", "0.12", text_svg, batt_svg)
+            (neutral_border, neutral_border_op, text_svg, batt_svg)
         }
         ToastKind::Disconnected => {
             let title = format!("{model_name} Disconnected");
             let text_svg = format!(
                 r##"
-            <text x="118" y="54" font-family="DM Sans" font-weight="600" font-size="17" fill="#f1f5f9">{title}</text>
+            <text x="118" y="54" font-family="Source Sans 3" font-weight="600" font-size="17" fill="{title_col}">{title}</text>
             "##
             );
-            ("#ffffff", "0.12", text_svg, String::new())
+            (neutral_border, neutral_border_op, text_svg, String::new())
         }
         ToastKind::LowBattery => {
             let title = format!("{model_name} Low Battery");
@@ -267,29 +337,29 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
             };
             let pct_svg = if payload.battery_percent.is_some() {
                 format!(
-                    r##"<text x="391" y="62" text-anchor="middle" font-family="DM Sans" font-weight="600" font-size="11.5" fill="#f87171">{pct}%</text>"##
+                    r##"<text x="391" y="62" text-anchor="middle" font-family="Source Sans 3" font-weight="600" font-size="11.5" fill="{batt_neg_fill}">{pct}%</text>"##
                 )
             } else {
                 String::new()
             };
             let text_svg = format!(
                 r##"
-            <text x="118" y="43" font-family="DM Sans" font-weight="600" font-size="16" fill="#f1f5f9">{title}</text>
-            <text x="118" y="63" font-family="DM Sans" font-weight="500" font-size="12.5" fill="#fca5a5">Connect USB to charge</text>
+            <text x="118" y="43" font-family="Source Sans 3" font-weight="600" font-size="16" fill="{title_col}">{title}</text>
+            <text x="118" y="63" font-family="Source Sans 3" font-weight="500" font-size="12.5" fill="{low_sub_col}">Connect USB to charge</text>
             "##
             );
             let batt_svg = format!(
                 r##"
             <g>
-              <line x1="358" y1="26" x2="358" y2="70" stroke="#f87171" stroke-opacity="0.28" stroke-width="1.2" />
-              <rect x="375" y="31" width="30" height="15" rx="3.5" fill="#0b0d11" stroke="#f87171" stroke-opacity="0.9" stroke-width="1.4" />
-              <rect x="378" y="34" width="{fill_w:.1}" height="9" rx="1.5" fill="#f87171" />
-              <rect x="406" y="35.5" width="2.8" height="6" rx="1.2" fill="#f87171" fill-opacity="0.9" />
+              <line x1="358" y1="26" x2="358" y2="70" stroke="{batt_neg_fill}" stroke-opacity="0.28" stroke-width="1.2" />
+              <rect x="375" y="31" width="30" height="15" rx="3.5" fill="{batt_well}" stroke="{batt_neg_fill}" stroke-opacity="0.9" stroke-width="1.4" />
+              <rect x="378" y="34" width="{fill_w:.1}" height="9" rx="1.5" fill="{batt_neg_fill}" />
+              <rect x="406" y="35.5" width="2.8" height="6" rx="1.2" fill="{batt_neg_fill}" fill-opacity="0.9" />
               {pct_svg}
             </g>
             "##
             );
-            ("#f87171", "0.42", text_svg, batt_svg)
+            (batt_neg_fill, neg_border_op, text_svg, batt_svg)
         }
     };
 
@@ -297,11 +367,11 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {CANVAS_W} {CANVAS_H}" width="{CANVAS_W}" height="{CANVAS_H}">
   <defs>
     <linearGradient id="pill-bg" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#171a22" stop-opacity="0.96" />
-      <stop offset="100%" stop-color="#101218" stop-opacity="0.96" />
+      <stop offset="0%" stop-color="{bg_top}" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="{bg_bot}" stop-opacity="0.98" />
     </linearGradient>
     <filter id="pill-shadow" x="-6%" y="-14%" width="112%" height="136%">
-      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#000000" flood-opacity="0.45" />
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#000000" flood-opacity="{shadow_op}" />
     </filter>
   </defs>
   <rect x="10" y="10" width="422" height="76" rx="14" fill="url(#pill-bg)" stroke="{pill_stroke}" stroke-opacity="{pill_stroke_opacity}" stroke-width="1" filter="url(#pill-shadow)" />
@@ -318,8 +388,10 @@ pub fn render_toast_pixmap(payload: &ToastPayload, scale: f32) -> Option<tiny_sk
     let h = (CANVAS_H * scale).round().max(1.0) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
 
-    let mut opts = resvg::usvg::Options::default();
-    opts.fontdb = build_fontdb();
+    let opts = resvg::usvg::Options {
+        fontdb: build_fontdb(),
+        ..Default::default()
+    };
 
     // 1. Render the dark rounded pill, text, and (when connected) battery indicator.
     let banner_svg = build_banner_svg(payload);
@@ -363,9 +435,10 @@ pub fn render_toast_square_icon(payload: &ToastPayload, size: u32) -> Option<(u3
         ToastKind::Disconnected => "#525866".to_owned(),
         ToastKind::LowBattery => "#ef4444".to_owned(),
     };
+    let badge_bg = format!("#{:06X}", payload.palette.bg_top);
     let bg_svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
-            <rect x="2" y="2" width="{w}" height="{w}" rx="{r}" fill="#141821" stroke="{accent}" stroke-opacity="0.65" stroke-width="2.5"/>
+            <rect x="2" y="2" width="{w}" height="{w}" rx="{r}" fill="{badge_bg}" stroke="{accent}" stroke-opacity="0.65" stroke-width="2.5"/>
         </svg>"##,
         w = s - 4.0,
         r = (s * 0.22).round(),
@@ -460,6 +533,7 @@ mod tests {
                     play_sound: false,
                     sound_volume_percent: 100,
                     scale_percent: 100,
+                    palette: ToastPalette::from_theme(&Theme::dark()),
                 };
                 let pm = render_toast_pixmap(&payload, 1.0).expect("toast pixmap should render");
                 assert_eq!(pm.width(), CANVAS_W as u32);
@@ -473,6 +547,7 @@ mod tests {
 
     #[test]
     fn low_battery_banner_svg_contains_warning_text_and_accent() {
+        let dark_theme = Theme::dark();
         let edge_payload = ToastPayload {
             is_edge: true,
             appearance: ControllerAppearance::AutoWhite,
@@ -484,13 +559,15 @@ mod tests {
             play_sound: false,
             sound_volume_percent: 100,
             scale_percent: 100,
+            palette: ToastPalette::from_theme(&dark_theme),
         };
         let edge_svg = build_banner_svg(&edge_payload);
         assert!(edge_svg.contains("DualSense Edge Low Battery"));
         assert!(edge_svg.contains("Connect USB to charge"));
         assert!(edge_svg.contains("15%"));
-        assert!(edge_svg.contains("#f87171"));
+        assert!(edge_svg.contains(&format!("#{:06X}", dark_theme.negative)));
 
+        let light_theme = Theme::light();
         let std_payload = ToastPayload {
             is_edge: false,
             appearance: ControllerAppearance::AutoWhite,
@@ -502,12 +579,16 @@ mod tests {
             play_sound: false,
             sound_volume_percent: 100,
             scale_percent: 100,
+            palette: ToastPalette::from_theme(&light_theme),
         };
         let std_svg = build_banner_svg(&std_payload);
         assert!(std_svg.contains("DualSense Low Battery"));
         assert!(std_svg.contains("Connect USB to charge"));
         assert!(std_svg.contains("10%"));
-        assert!(std_svg.contains("#f87171"));
+        assert!(std_svg.contains(&format!("#{:06X}", light_theme.negative)));
+        assert!(std_svg.contains("#FFFFFF"));
+        let light_pm = render_toast_pixmap(&std_payload, 1.0).expect("light toast renders");
+        assert_eq!(light_pm.width(), CANVAS_W as u32);
     }
 
     #[test]

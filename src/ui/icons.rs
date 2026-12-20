@@ -2,7 +2,7 @@ use gpui::{Div, PathBuilder, Pixels, Point, Window, canvas, div, point, prelude:
 
 use super::theme::{color, color_alpha};
 
-const ICON_STROKE: f32 = 1.6;
+const ICON_STROKE: f32 = 1.75;
 const MICRO_STROKE: f32 = 1.9;
 
 #[derive(Clone, Copy)]
