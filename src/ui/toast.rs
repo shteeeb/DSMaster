@@ -8,6 +8,7 @@ use crate::ui::theme::Theme;
 // Windows; see `toast/sys_linux.rs` for Linux).
 #[cfg_attr(windows, path = "toast/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "toast/sys_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "toast/sys_macos.rs")]
 mod sys;
 pub use self::sys::{play_notify_sound, show_toast_popup};
 
