@@ -2031,7 +2031,10 @@ impl DsMasterView {
             self.config.settings_mut_for(self.edit_mac()).turbo.target = btn;
             self.commit_config(cx);
             self.set_status_notice(
-                crate::i18n::t_args_str("notice-turbo-set", &[("button", btn.label().into())]),
+                crate::i18n::t_args_str(
+                    "notice-turbo-set",
+                    &[("button", btn.display_label().into())],
+                ),
                 Some(NOTICE_TTL),
             );
             return true;
@@ -2181,7 +2184,7 @@ impl DsMasterView {
                             crate::i18n::t_args_str(
                                 "notice-hotkey-bound",
                                 &[
-                                    ("button", src.label().into()),
+                                    ("button", src.display_label().into()),
                                     ("combo", label.as_str().into()),
                                 ],
                             ),
@@ -2212,7 +2215,7 @@ impl DsMasterView {
                                     &[
                                         ("step", len.into()),
                                         ("combo", label.as_str().into()),
-                                        ("button", src.label().into()),
+                                        ("button", src.display_label().into()),
                                     ],
                                 ),
                                 Some(NOTICE_TTL),
@@ -2474,7 +2477,7 @@ impl DsMasterView {
                 window.remove_window();
             } else {
                 self.set_status_notice(
-                    "No system tray detected — window minimized instead",
+                    crate::i18n::t_str("notice-tray-unavailable-minimized"),
                     Some(NOTICE_TTL),
                 );
                 window.minimize_window();
@@ -2592,11 +2595,14 @@ impl DsMasterView {
                 if let Some(engine) = &self.engine {
                     match engine.disconnect_bluetooth_mac(mac) {
                         Ok(()) => self.set_status_notice(
-                            "Bluetooth controller disconnected",
+                            crate::i18n::t_str("devinfo-bt-disconnected"),
                             Some(NOTICE_TTL),
                         ),
                         Err(e) => self.set_status_notice(
-                            format!("Bluetooth disconnect failed: {e}"),
+                            crate::i18n::t_args_str(
+                                "devinfo-bt-disconnect-failed",
+                                &[("err", e.to_string().into())],
+                            ),
                             Some(NOTICE_ERROR_TTL),
                         ),
                     }
@@ -2703,7 +2709,7 @@ impl DsMasterView {
         self.update_check = Some(UpdateCheckJob::spawn());
         self.update_check_manual = manual;
         if manual {
-            self.update_status_text = Some("Checking GitHub Releases…".to_owned());
+            self.update_status_text = Some(crate::i18n::t_str("updater-checking-releases"));
         }
         cx.notify();
     }
@@ -3240,7 +3246,10 @@ impl DsMasterView {
         self.active_slider = None;
         self.apply_slider_live(slider, default_ratio, cx);
         self.commit_config(cx);
-        self.set_status_notice("Reset to default", Some(NOTICE_TTL));
+        self.set_status_notice(
+            crate::i18n::t_str("notice-reset-to-default"),
+            Some(NOTICE_TTL),
+        );
     }
 
     fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
@@ -3259,15 +3268,14 @@ impl DsMasterView {
 
     fn create_profile(&mut self, cx: &mut Context<Self>) {
         let mut n = 2usize;
-        while self
-            .config
-            .profiles
-            .iter()
-            .any(|p| p.name == format!("Profile {n}"))
-        {
+        let name = loop {
+            let candidate =
+                crate::i18n::t_args_str("profiles-numbered-name", &[("number", n.into())]);
+            if !self.config.profiles.iter().any(|p| p.name == candidate) {
+                break candidate;
+            }
             n += 1;
-        }
-        let name = format!("Profile {n}");
+        };
         let settings = self.config.settings_for(self.edit_mac());
         self.config.profiles.push(NamedProfile {
             name: name.clone(),
@@ -3503,7 +3511,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Triggers & haptics"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-triggers")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Triggers;
                         cx.notify();
@@ -3520,7 +3528,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Triggers & haptics"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-triggers")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Triggers;
                         cx.notify();
@@ -3537,7 +3545,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Lighting & LEDs"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-lighting")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Lighting;
                         cx.notify();
@@ -3554,7 +3562,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Sticks & curves"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-sticks")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::Sticks;
                         cx.notify();
@@ -3571,7 +3579,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Motion & remap"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-motion")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::MotionRemap;
                         cx.notify();
@@ -3588,7 +3596,7 @@ impl DsMasterView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(color_alpha(theme.text_primary, 0x12)))
-                    .tooltip(text_tooltip("Motion & remap"))
+                    .tooltip(text_tooltip(crate::i18n::t("nav-motion")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = ActivePage::MotionRemap;
                         cx.notify();
@@ -3619,7 +3627,7 @@ impl DsMasterView {
                     div()
                         .text_size(px(13.0))
                         .text_color(color(theme.text_muted))
-                        .child("Select a zone to configure"),
+                        .child(crate::i18n::t("overview-select-zone")),
                 )
                 .child(
                     div()
@@ -3639,7 +3647,7 @@ impl DsMasterView {
                     div()
                         .text_size(px(13.0))
                         .text_color(color(theme.text_muted))
-                        .child("Connect a DualSense over USB or Bluetooth"),
+                        .child(crate::i18n::t("gyro-stage-connect-hint")),
                 )
         };
 

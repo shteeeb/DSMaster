@@ -357,14 +357,14 @@ fn binding_badge(
             ButtonAction::Key { .. } | ButtonAction::Media(_) | ButtonAction::Macro { .. } => {
                 act.format_label()
             }
-            ButtonAction::None => btn.label().to_owned(),
+            ButtonAction::None => btn.display_label(),
         };
     }
     let dst = button_map.get(btn);
     if dst != btn {
-        format!("→ {}", dst.label())
+        format!("→ {}", dst.display_label())
     } else {
-        "Default".to_owned()
+        crate::i18n::t_str("state-default")
     }
 }
 
@@ -459,7 +459,7 @@ impl RenderOnce for DiagramCalloutPill {
             })
             .text_color(color(theme.text_primary))
             .whitespace_nowrap()
-            .child(btn.label());
+            .child(btn.display_label());
 
         let badge_el = div()
             .text_size(px(11.0))

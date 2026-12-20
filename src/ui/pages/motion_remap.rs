@@ -841,7 +841,7 @@ impl DsMasterView {
             .unwrap_or(0);
         let turbo_picker = SpPicker::new(
             "mr-turbo-target-picker",
-            turbo_targets.iter().map(|b| b.label()).collect(),
+            turbo_targets.iter().map(|b| b.display_label()).collect(),
         )
         .selected(turbo_target_idx)
         .min_w(px(156.0))
@@ -1035,7 +1035,7 @@ impl DsMasterView {
                 SpActionButton::new("mr-dst-swap")
                     .label(t_args(
                         "motion-inspector-swap",
-                        &[("button", cur_dst.label().into())],
+                        &[("button", cur_dst.display_label().into())],
                     ))
                     .small()
                     .on_click({
@@ -1053,7 +1053,10 @@ impl DsMasterView {
             );
         }
 
-        let title = t_args("motion-inspector-title", &[("button", src.label().into())]);
+        let title = t_args(
+            "motion-inspector-title",
+            &[("button", src.display_label().into())],
+        );
 
         if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
             return SpSection::new(title)
@@ -1079,7 +1082,7 @@ impl DsMasterView {
                 if b == RemappableButton::None {
                     t("motion-inspector-disabled-off")
                 } else {
-                    SharedString::from(b.label())
+                    SharedString::from(b.display_label())
                 }
             })
             .collect();
@@ -1265,7 +1268,7 @@ impl DsMasterView {
             let active = cur_act == ButtonAction::Media(mk);
             media_row = media_row.child(
                 SpActionButton::new(SharedString::from(format!("mr-mk-{}", mk.label())))
-                    .label(mk.label())
+                    .label(mk.display_label())
                     .selected(active)
                     .on_click({
                         let view = view_weak.clone();
@@ -1398,7 +1401,7 @@ impl DsMasterView {
                     } else {
                         t_args(
                             "motion-inspector-out-remapped",
-                            &[("button", cur_dst.label().into())],
+                            &[("button", cur_dst.display_label().into())],
                         )
                     },
                 ),

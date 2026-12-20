@@ -47,3 +47,5 @@ profiles-copy-toml = TOML olarak kopyala
 profiles-reset-settings = Ayarları sıfırla
 profiles-delete-confirm-msg = “{ $name }” silinsin mi? Bu işlem geri alınamaz.
 profiles-delete-confirm-btn = Silmeyi onayla
+
+profiles-numbered-name = Profil { $number }

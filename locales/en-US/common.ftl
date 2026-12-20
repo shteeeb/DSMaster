@@ -342,3 +342,7 @@ platform-driver-footer-running = { $os ->
     [macos] Enable DSMaster in System Settings → Privacy & Security
    *[linux] Enter your password in the prompt to finish setup
 }
+
+action-select = Select…
+notice-tray-unavailable-minimized = No system tray detected — window minimized instead
+notice-reset-to-default = Reset to default

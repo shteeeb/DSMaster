@@ -104,34 +104,6 @@ fn run_chime(vol: u8, generation: u64) {
     }
 }
 
-fn toast_text(payload: &ToastPayload) -> (String, String) {
-    let (use_edge, _) = payload.appearance.resolve(payload.is_edge);
-    let model = if use_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
-    match payload.kind {
-        ToastKind::Connected => {
-            let body = match (payload.battery_status, payload.battery_percent) {
-                (BatteryStatus::Full, _) => "Battery 100%".to_owned(),
-                (BatteryStatus::Charging, Some(pct)) => format!("Charging · {}%", pct.min(100)),
-                (BatteryStatus::Discharging, Some(pct)) => format!("Battery {}%", pct.min(100)),
-                _ => String::new(),
-            };
-            (format!("{model} Connected"), body)
-        }
-        ToastKind::Disconnected => (format!("{model} Disconnected"), String::new()),
-        ToastKind::LowBattery => {
-            let body = match payload.battery_percent {
-                Some(pct) => format!("Connect USB to charge · {}%", pct.min(100)),
-                None => "Connect USB to charge".to_owned(),
-            };
-            (format!("{model} Low Battery"), body)
-        }
-    }
-}
-
 fn escape_applescript(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -149,7 +121,7 @@ pub fn show_toast_popup(payload: ToastPayload) {
     if payload.play_sound && payload.sound_volume_percent > 0 {
         play_notify_sound(payload.sound_volume_percent);
     }
-    let (title, body) = toast_text(&payload);
+    let (title, body) = payload.desktop_text();
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
         escape_applescript(&body),

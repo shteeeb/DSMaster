@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ElementId, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, Pixels, RenderOnce, SharedString, Window, deferred, div, ease_out_quint,
-    prelude::*, px,
+    KeyDownEvent, Pixels, RenderOnce, ScrollHandle, SharedString, Window, deferred, div,
+    ease_out_quint, prelude::*, px,
 };
 
 use super::button::ControlSize;
@@ -21,6 +21,7 @@ struct PickerState {
     open: bool,
     highlighted: usize,
     closed_at: Option<Instant>,
+    scroll: ScrollHandle,
 }
 
 /// Spectrum dropdown picker (`sp-picker`) with internal `window.use_keyed_state` open/close
@@ -53,7 +54,7 @@ impl SpPicker {
             id: id.into(),
             options: options.into_iter().map(Into::into).collect(),
             selected_index: 0,
-            placeholder: SharedString::from("Select…"),
+            placeholder: crate::i18n::t("action-select"),
             size: ControlSize::Md,
             min_width: px(164.0),
             max_width: None,
@@ -227,6 +228,7 @@ impl RenderOnce for SpPicker {
                     } else if !just_closed {
                         s.open = true;
                         s.highlighted = selected_idx;
+                        s.scroll.scroll_to_item(selected_idx);
                     }
                     cx.notify();
                 });
@@ -251,6 +253,7 @@ impl RenderOnce for SpPicker {
                         state_key_ev.update(cx, |s, cx| {
                             s.open = true;
                             s.highlighted = selected_idx;
+                            s.scroll.scroll_to_item(selected_idx);
                             cx.notify();
                         });
                     }
@@ -272,6 +275,7 @@ impl RenderOnce for SpPicker {
                         state_key_ev.update(cx, |s, cx| {
                             if let Some(next) = step_index(s.highlighted, len, key, true) {
                                 s.highlighted = next;
+                                s.scroll.scroll_to_item(next);
                                 cx.notify();
                             }
                         });
@@ -319,7 +323,8 @@ impl RenderOnce for SpPicker {
                 .flex()
                 .flex_col()
                 .max_h(self.menu_max_height)
-                .overflow_y_scroll();
+                .overflow_y_scroll()
+                .track_scroll(&state.read(cx).scroll);
 
             for (idx, opt) in self.options.into_iter().enumerate() {
                 let is_selected = idx == selected_idx;

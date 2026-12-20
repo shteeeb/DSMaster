@@ -9,48 +9,112 @@ use fluent_bundle::{FluentArgs, FluentResource, FluentValue};
 use gpui::SharedString;
 use unic_langid::LanguageIdentifier;
 
-/// Supported bundled languages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Locale {
-    EnUs,
-    Tr,
+macro_rules! bundled_locales {
+    ($($variant:ident => ($code:literal, $native_name:literal)),+ $(,)?) => {
+        /// Supported bundled languages.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Locale {
+            $($variant,)+
+        }
+
+        impl Locale {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Canonical BCP-47 identifier persisted in `AppConfig::language`.
+            pub const fn code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            /// Language name as it appears in the picker.
+            pub const fn native_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $native_name,)+
+                }
+            }
+        }
+
+        fn files_for(locale: Locale) -> &'static [(&'static str, &'static str)] {
+            match locale {
+                $(Locale::$variant => locale_files!($code;
+                    "common.ftl", "controller.ftl", "profiles.ftl", "settings.ftl",
+                    "sidebar.ftl", "tray.ftl"
+                ),)+
+            }
+        }
+    };
+}
+
+macro_rules! locale_files {
+    ($dir:literal; $($file:literal),+ $(,)?) => {
+        &[$(($file, include_str!(concat!("../locales/", $dir, "/", $file))),)+]
+    };
+}
+
+bundled_locales! {
+    EnUs => ("en-US", "English"),
+    Az => ("az", "Azərbaycanca"),
+    De => ("de", "Deutsch"),
+    Es => ("es", "Español"),
+    Fr => ("fr", "Français"),
+    It => ("it", "Italiano"),
+    Ms => ("ms", "Bahasa Melayu"),
+    Pt => ("pt", "Português"),
+    Tr => ("tr", "Türkçe"),
+    Vi => ("vi", "Tiếng Việt"),
+    El => ("el", "Ελληνικά"),
+    Ru => ("ru", "Русский"),
+    He => ("he", "עברית"),
+    Ar => ("ar", "العربية"),
+    Ur => ("ur", "اردو"),
+    Fa => ("fa", "فارسی"),
+    Hi => ("hi", "हिन्दी"),
+    Bn => ("bn", "বাংলা"),
+    Ja => ("ja", "日本語"),
+    Ko => ("ko", "한국어"),
+    ZhHans => ("zh-Hans", "简体中文"),
+    ZhHant => ("zh-Hant", "繁體中文"),
 }
 
 impl Locale {
-    pub const ALL: [Self; 2] = [Self::EnUs, Self::Tr];
-
-    /// Canonical BCP-47 identifier persisted in `AppConfig::language`.
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::EnUs => "en-US",
-            Self::Tr => "tr",
-        }
-    }
-
-    /// Native autonym displayed in the language picker so users can always recognize it.
-    pub const fn native_name(self) -> &'static str {
-        match self {
-            Self::EnUs => "English",
-            Self::Tr => "Türkçe",
-        }
-    }
-
-    /// Matches a BCP-47 tag or POSIX locale string (e.g. `"tr"`, `"tr-TR"`, `"tr_TR.UTF-8"`).
+    /// Matches a BCP-47 tag or POSIX locale (e.g. `"fr-CA"`, `"fr_CA.UTF-8"`).
     pub fn from_code(raw: &str) -> Option<Self> {
-        let normalized = raw
+        let tag: LanguageIdentifier = raw
             .trim()
-            .split('.')
-            .next()
-            .unwrap_or("")
+            .split(['.', '@'])
+            .next()?
             .replace('_', "-")
-            .to_ascii_lowercase();
-        if normalized == "tr" || normalized.starts_with("tr-") {
-            Some(Self::Tr)
-        } else if normalized == "en" || normalized.starts_with("en-") {
-            Some(Self::EnUs)
-        } else {
-            None
+            .parse()
+            .ok()?;
+
+        match tag.language.as_str() {
+            "zh" => {
+                let traditional = match tag.script.as_ref().map(|script| script.as_str()) {
+                    Some("Hant") => true,
+                    Some("Hans") => false,
+                    _ => matches!(
+                        tag.region.as_ref().map(|region| region.as_str()),
+                        Some("TW" | "HK" | "MO")
+                    ),
+                };
+                Some(if traditional {
+                    Self::ZhHant
+                } else {
+                    Self::ZhHans
+                })
+            }
+            // Some systems still return the legacy Hebrew language code.
+            "iw" => Some(Self::He),
+            language => Self::ALL
+                .iter()
+                .copied()
+                .find(|locale| locale.code().split('-').next() == Some(language)),
         }
+    }
+
+    const fn is_rtl(self) -> bool {
+        matches!(self, Self::Ar | Self::Fa | Self::He | Self::Ur)
     }
 }
 
@@ -80,40 +144,14 @@ pub fn resolve_locale(configured: Option<&str>) -> Locale {
         .unwrap_or_else(detect_system_locale)
 }
 
-const EN_US_FILES: &[(&str, &str)] = &[
-    ("common.ftl", include_str!("../locales/en-US/common.ftl")),
-    ("sidebar.ftl", include_str!("../locales/en-US/sidebar.ftl")),
-    ("controller.ftl", include_str!("../locales/en-US/controller.ftl")),
-    ("profiles.ftl", include_str!("../locales/en-US/profiles.ftl")),
-    ("settings.ftl", include_str!("../locales/en-US/settings.ftl")),
-    ("tray.ftl", include_str!("../locales/en-US/tray.ftl")),
-];
-
-const TR_FILES: &[(&str, &str)] = &[
-    ("common.ftl", include_str!("../locales/tr/common.ftl")),
-    ("sidebar.ftl", include_str!("../locales/tr/sidebar.ftl")),
-    ("controller.ftl", include_str!("../locales/tr/controller.ftl")),
-    ("profiles.ftl", include_str!("../locales/tr/profiles.ftl")),
-    ("settings.ftl", include_str!("../locales/tr/settings.ftl")),
-    ("tray.ftl", include_str!("../locales/tr/tray.ftl")),
-];
-
-fn files_for(locale: Locale) -> &'static [(&'static str, &'static str)] {
-    match locale {
-        Locale::EnUs => EN_US_FILES,
-        Locale::Tr => TR_FILES,
-    }
-}
-
 fn build_bundle(locale: Locale) -> FluentBundle<FluentResource> {
     let langid: LanguageIdentifier = locale
         .code()
         .parse()
         .expect("bundled locale code must be a valid BCP-47 identifier");
     let mut bundle = FluentBundle::new_concurrent(vec![langid]);
-    // Disable invisible Unicode BiDi isolation marks (\u{2068}/\u{2069}) around interpolated
-    // arguments so monospace labels, Win32/D-Bus tray menus, and 127-char tooltips render cleanly.
-    bundle.set_use_isolating(false);
+    // Keep interpolated text, such as Latin controller names, separate from RTL text.
+    bundle.set_use_isolating(locale.is_rtl());
 
     for (file_name, src) in files_for(locale) {
         let resource = match FluentResource::try_new((*src).to_owned()) {
@@ -281,11 +319,11 @@ mod tests {
 
     use super::*;
 
-    fn extract_message_ids(files: &[(&str, &str)]) -> BTreeSet<String> {
+    fn extract_message_ids(locale: Locale) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
-        for (name, src) in files {
+        for (name, src) in files_for(locale) {
             let _res = FluentResource::try_new((*src).to_owned())
-                .unwrap_or_else(|(_, errs)| panic!("Fluent parse error in {name}: {errs:?}"));
+                .unwrap_or_else(|(_, errs)| panic!("{}/{name}: {errs:?}", locale.code()));
             for line in src.lines() {
                 if line.starts_with(|c: char| c.is_ascii_alphabetic())
                     && let Some((lhs, _)) = line.split_once('=')
@@ -298,7 +336,8 @@ mod tests {
                     {
                         assert!(
                             ids.insert(id.to_owned()),
-                            "Duplicate Fluent message id `{id}` in {name}"
+                            "Duplicate Fluent message id `{id}` in {}/{name}",
+                            locale.code()
                         );
                     }
                 }
@@ -309,37 +348,108 @@ mod tests {
 
     #[test]
     fn all_bundled_ftl_files_parse_cleanly_and_match_keys() {
-        let en_ids = extract_message_ids(EN_US_FILES);
-        let tr_ids = extract_message_ids(TR_FILES);
-
-        let missing_in_tr: Vec<_> = en_ids.difference(&tr_ids).collect();
-        let extra_in_tr: Vec<_> = tr_ids.difference(&en_ids).collect();
-        assert!(
-            missing_in_tr.is_empty(),
-            "Keys present in en-US but missing in tr: {missing_in_tr:?}"
-        );
-        assert!(
-            extra_in_tr.is_empty(),
-            "Keys present in tr but missing in en-US: {extra_in_tr:?}"
-        );
+        let en_ids = extract_message_ids(Locale::EnUs);
+        for &locale in Locale::ALL {
+            if locale == Locale::EnUs {
+                continue;
+            }
+            let ids = extract_message_ids(locale);
+            let missing: Vec<_> = en_ids.difference(&ids).collect();
+            let extra: Vec<_> = ids.difference(&en_ids).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{} differs from en-US: missing {missing:?}, extra {extra:?}",
+                locale.code()
+            );
+        }
     }
 
     #[test]
     fn locale_from_code_matches_common_formats() {
+        for &locale in Locale::ALL {
+            assert_eq!(Locale::from_code(locale.code()), Some(locale));
+        }
         assert_eq!(Locale::from_code("en"), Some(Locale::EnUs));
-        assert_eq!(Locale::from_code("en-US"), Some(Locale::EnUs));
         assert_eq!(Locale::from_code("en_GB.UTF-8"), Some(Locale::EnUs));
-        assert_eq!(Locale::from_code("tr"), Some(Locale::Tr));
         assert_eq!(Locale::from_code("tr-TR"), Some(Locale::Tr));
         assert_eq!(Locale::from_code("tr_TR.UTF-8"), Some(Locale::Tr));
-        assert_eq!(Locale::from_code("fr-FR"), None);
+        assert_eq!(Locale::from_code("es-419"), Some(Locale::Es));
+        assert_eq!(Locale::from_code(" es_MX.UTF-8 "), Some(Locale::Es));
+        assert_eq!(Locale::from_code("FR-ca"), Some(Locale::Fr));
+        assert_eq!(Locale::from_code("fr_FR@euro"), Some(Locale::Fr));
+        assert_eq!(Locale::from_code("iw_IL"), Some(Locale::He));
+        assert_eq!(Locale::from_code("pt-BR"), Some(Locale::Pt));
+        assert_eq!(Locale::from_code("id-ID"), None);
+    }
+
+    #[test]
+    fn chinese_locale_uses_the_script_before_the_region() {
+        for (tag, locale) in [
+            ("zh", Locale::ZhHans),
+            ("zh_CN.UTF-8", Locale::ZhHans),
+            ("zh-SG", Locale::ZhHans),
+            ("zh_TW.UTF-8", Locale::ZhHant),
+            ("zh-HK", Locale::ZhHant),
+            ("zh-MO", Locale::ZhHant),
+            ("zh-Hant-CN", Locale::ZhHant),
+            ("zh-Hans-TW", Locale::ZhHans),
+        ] {
+            assert_eq!(Locale::from_code(tag), Some(locale), "{tag}");
+        }
     }
 
     #[test]
     fn catalogs_format_basic_keys() {
-        let en = Catalog::new(Locale::EnUs);
-        assert_eq!(en.format("settings-language-title", None), "Language");
-        let tr = Catalog::new(Locale::Tr);
-        assert_eq!(tr.format("settings-language-title", None), "Dil");
+        for (locale, title) in [
+            (Locale::EnUs, "Language"),
+            (Locale::Es, "Idioma"),
+            (Locale::Fr, "Langue"),
+            (Locale::Tr, "Dil"),
+        ] {
+            assert_eq!(
+                Catalog::new(locale).format("settings-language-title", None),
+                title
+            );
+        }
+    }
+
+    #[test]
+    fn localized_catalogs_format_platform_variants() {
+        let catalog = Catalog::new(Locale::Ja);
+        let mut args = FluentArgs::new();
+        for (os, expected) in [
+            ("windows", "インストール"),
+            ("macos", "システム設定を開く"),
+            ("linux", "権限を設定"),
+        ] {
+            args.set("os", os);
+            assert_eq!(
+                catalog.format("platform-driver-install-button", Some(&args)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn partial_catalogs_use_english_for_missing_messages() {
+        let catalog = Catalog {
+            locale: Locale::Ja,
+            active: FluentBundle::new_concurrent(vec!["ja".parse().unwrap()]),
+            fallback: build_bundle(Locale::EnUs),
+        };
+        assert_eq!(
+            catalog.format("enum-trigger-desc-off", None),
+            "No motorized resistance"
+        );
+    }
+
+    #[test]
+    fn rtl_catalogs_isolate_inserted_controller_names() {
+        let mut args = FluentArgs::new();
+        args.set("model", "DualSense");
+        for locale in [Locale::Ar, Locale::Fa, Locale::He, Locale::Ur] {
+            let title = Catalog::new(locale).format("toast-connected", Some(&args));
+            assert!(title.contains("\u{2068}DualSense\u{2069}"), "{title}");
+        }
     }
 }

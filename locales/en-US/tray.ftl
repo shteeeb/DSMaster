@@ -37,3 +37,7 @@ notif-body-full = { $transport } · Battery 100% (Full)
 notif-body-error = { $transport } · Battery error
 notif-low-battery-title = { $model } Low Battery ({ $percent }%)
 notif-low-battery-body = Connect USB to charge your controller
+
+toast-battery-level = Battery { $percent }%
+toast-battery-charging = Charging · { $percent }%
+toast-low-battery-sub-with-level = Connect USB to charge · { $percent }%

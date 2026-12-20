@@ -1023,37 +1023,9 @@ fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<()> {
 // Notification fallback
 // ---------------------------------------------------------------------------
 
-fn fallback_text(payload: &ToastPayload) -> (String, String) {
-    let (use_edge, _) = payload.appearance.resolve(payload.is_edge);
-    let model = if use_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
-    match payload.kind {
-        ToastKind::Connected => {
-            let body = match (payload.battery_status, payload.battery_percent) {
-                (BatteryStatus::Full, _) => "Battery 100%".to_owned(),
-                (BatteryStatus::Charging, Some(pct)) => format!("Charging · {}%", pct.min(100)),
-                (BatteryStatus::Discharging, Some(pct)) => format!("Battery {}%", pct.min(100)),
-                _ => String::new(),
-            };
-            (format!("{model} Connected"), body)
-        }
-        ToastKind::Disconnected => (format!("{model} Disconnected"), String::new()),
-        ToastKind::LowBattery => {
-            let body = match payload.battery_percent {
-                Some(pct) => format!("Connect USB to charge · {}%", pct.min(100)),
-                None => "Connect USB to charge".to_owned(),
-            };
-            (format!("{model} Low Battery"), body)
-        }
-    }
-}
-
 fn show_notification_fallback(payload: &ToastPayload) {
     let image = render_toast_square_icon(payload, 96);
-    let (title, body) = fallback_text(payload);
+    let (title, body) = payload.desktop_text();
     send_desktop_notification(DesktopNotification {
         title,
         body,
@@ -1197,17 +1169,17 @@ mod tests {
     #[test]
     fn fallback_text_matches_banner() {
         assert_eq!(
-            fallback_text(&payload(ToastKind::LowBattery)),
+            payload(ToastKind::LowBattery).desktop_text(),
             (
                 "DualSense Low Battery".to_owned(),
                 "Connect USB to charge · 15%".to_owned()
             )
         );
         assert_eq!(
-            fallback_text(&payload(ToastKind::Connected)),
+            payload(ToastKind::Connected).desktop_text(),
             ("DualSense Connected".to_owned(), "Battery 15%".to_owned())
         );
-        assert_eq!(fallback_text(&payload(ToastKind::Disconnected)).1, "");
+        assert_eq!(payload(ToastKind::Disconnected).desktop_text().1, "");
     }
 
     #[test]

@@ -457,6 +457,18 @@ impl MediaKey {
         }
     }
 
+    pub fn display_label(self) -> String {
+        let key = match self {
+            Self::VolumeUp => "media-volume-up",
+            Self::VolumeDown => "media-volume-down",
+            Self::VolumeMute => "media-mute",
+            Self::PlayPause => "media-play-pause",
+            Self::NextTrack => "media-next-track",
+            Self::PrevTrack => "media-prev-track",
+        };
+        crate::i18n::t_str(key)
+    }
+
     #[inline]
     pub fn vk(self) -> u16 {
         match self {
@@ -505,8 +517,10 @@ impl ButtonAction {
     }
 
     pub fn format_label(&self) -> String {
+        use crate::i18n::{t_args_str, t_str};
+
         match *self {
-            Self::None => "None".to_owned(),
+            Self::None => t_str("state-none"),
             Self::Key {
                 vk,
                 modifiers,
@@ -514,20 +528,21 @@ impl ButtonAction {
             } => {
                 let combo = format_key_combo(vk, modifiers);
                 if hold {
-                    format!("{combo} (Hold)")
+                    t_args_str("motion-binding-hold", &[("combo", combo.into())])
                 } else {
                     combo
                 }
             }
-            Self::Media(m) => m.label().to_owned(),
+            Self::Media(m) => m.display_label(),
             Self::Macro { steps, len } => {
                 let n = (len as usize).min(MAX_MACRO_STEPS);
                 if n == 0 {
-                    "Macro (empty)".to_owned()
+                    t_str("motion-binding-macro-empty")
                 } else if n == 1 {
-                    format!("Macro: {}", format_key_combo(steps[0].vk, steps[0].modifiers))
+                    let combo = format_key_combo(steps[0].vk, steps[0].modifiers);
+                    t_args_str("motion-binding-macro-single", &[("combo", combo.into())])
                 } else {
-                    format!("Macro ({n} steps)")
+                    t_args_str("motion-binding-macro-count", &[("count", n.into())])
                 }
             }
         }
@@ -865,6 +880,28 @@ impl RemappableButton {
             Self::EdgePaddleL => "Paddle L",
             Self::EdgePaddleR => "Paddle R",
         }
+    }
+
+    pub fn display_label(self) -> String {
+        let key = match self {
+            Self::None => "state-off",
+            Self::Cross => "remap-button-cross",
+            Self::Circle => "remap-button-circle",
+            Self::Square => "remap-button-square",
+            Self::Triangle => "remap-button-triangle",
+            Self::Options => "remap-button-options",
+            Self::Create => "remap-button-create",
+            Self::Touchpad => "enum-gyro-touchpad",
+            Self::MicMute => "remap-button-mic-mute",
+            Self::DpadUp => "remap-button-dpad-up",
+            Self::DpadDown => "remap-button-dpad-down",
+            Self::DpadLeft => "remap-button-dpad-left",
+            Self::DpadRight => "remap-button-dpad-right",
+            Self::EdgePaddleL => "remap-button-paddle-left",
+            Self::EdgePaddleR => "remap-button-paddle-right",
+            _ => return self.label().to_owned(),
+        };
+        crate::i18n::t_str(key)
     }
 }
 

@@ -37,3 +37,7 @@ notif-body-full = { $transport } · Pil %100 (Dolu)
 notif-body-error = { $transport } · Pil hatası
 notif-low-battery-title = { $model } Düşük Pil (%{ $percent })
 notif-low-battery-body = Kontrolcünüzü şarj etmek için USB bağlayın
+
+toast-battery-level = Pil %{ $percent }
+toast-battery-charging = Şarj oluyor · %{ $percent }
+toast-low-battery-sub-with-level = Şarj için USB kablosunu bağlayın · %{ $percent }

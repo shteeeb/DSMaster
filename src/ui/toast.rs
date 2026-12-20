@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::engine::profiles_store::ControllerAppearance;
 use crate::i18n::{t_args_str, t_str};
@@ -231,20 +231,60 @@ fn select_svg_template(appearance: ControllerAppearance, detected_is_edge: bool)
     }
 }
 
-fn build_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+static TOAST_FONTS: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = resvg::usvg::fontdb::Database::new();
     db.load_font_data(FONT_SOURCESANS_500.to_vec());
     db.load_font_data(FONT_SOURCESANS_600.to_vec());
+    db.load_system_fonts();
     Arc::new(db)
+});
+
+impl ToastPayload {
+    fn model_name(&self) -> &'static str {
+        let (use_edge, _) = self.appearance.resolve(self.is_edge);
+        if use_edge {
+            "DualSense Edge"
+        } else {
+            "DualSense"
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn desktop_text(&self) -> (String, String) {
+        let percentage_text =
+            |key, percent: u8| t_args_str(key, &[("percent", percent.min(100).into())]);
+        let (title, body) = match self.kind {
+            ToastKind::Connected => {
+                let body = match (self.battery_status, self.battery_percent) {
+                    (BatteryStatus::Full, _) => percentage_text("toast-battery-level", 100),
+                    (BatteryStatus::Charging, Some(percent)) => {
+                        percentage_text("toast-battery-charging", percent)
+                    }
+                    (BatteryStatus::Discharging, Some(percent)) => {
+                        percentage_text("toast-battery-level", percent)
+                    }
+                    _ => String::new(),
+                };
+                ("toast-connected", body)
+            }
+            ToastKind::Disconnected => ("toast-disconnected", String::new()),
+            ToastKind::LowBattery => {
+                let body = match self.battery_percent {
+                    Some(percent) => percentage_text("toast-low-battery-sub-with-level", percent),
+                    None => t_str("toast-low-battery-sub"),
+                };
+                ("toast-low-battery", body)
+            }
+        };
+        (
+            t_args_str(title, &[("model", self.model_name().into())]),
+            body,
+        )
+    }
 }
 
 fn build_banner_svg(payload: &ToastPayload) -> String {
-    let (use_edge, _) = payload.appearance.resolve(payload.is_edge);
-    let model_name = if use_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
+    let model_name = payload.model_name();
 
     // Surface & status tokens derived from the active DSMaster palette.
     let p = payload.palette;
@@ -392,7 +432,7 @@ pub fn render_toast_pixmap(payload: &ToastPayload, scale: f32) -> Option<tiny_sk
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
 
     let opts = resvg::usvg::Options {
-        fontdb: build_fontdb(),
+        fontdb: Arc::clone(&TOAST_FONTS),
         ..Default::default()
     };
 

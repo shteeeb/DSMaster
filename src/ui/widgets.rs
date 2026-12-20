@@ -9,6 +9,7 @@ use gpui::{
 
 use super::theme::{FONT_MONO, FONT_SANS, Theme, color, color_alpha};
 use crate::engine::profile::{DeadzoneShape, StickTuning};
+use crate::i18n::{t_args_str, t_str};
 
 pub const SLIDER_SLOTS: usize = 28;
 
@@ -247,9 +248,12 @@ pub fn deadzone_showcase(
         .round() as u32;
 
     let readout = if connected {
-        format!("In {raw_pct}% · Out {out_pct}%")
+        t_args_str(
+            "sticks-live-readout",
+            &[("raw", raw_pct.into()), ("output", out_pct.into())],
+        )
     } else {
-        "Move stick to test".to_owned()
+        t_str("sticks-live-test")
     };
 
     let readout_el = div()

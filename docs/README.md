@@ -34,6 +34,8 @@
 - **Emulators, Mods & Profiles** — CemuHook/DSU motion server (`:26760`), DSX UDP mod server (`:6969`), per-app auto-switching, TOML export/import, and DSX profile import.
 - **Desktop QoL** — System tray with live battery icon, desktop notifications, Bluetooth idle auto-disconnect, launch at startup, and built-in auto-updater.
 
+Choose the interface language under **Settings → General → Appearance → Language**. All 22 bundled locales cover the full interface message catalog, including controller settings, platform permissions, profile management, and notifications.
+
 ## Download
 
 Grab the latest build from [GitHub Releases](https://github.com/tassak-dozu/DSMaster/releases):

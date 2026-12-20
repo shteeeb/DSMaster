@@ -53,3 +53,5 @@ profiles-copy-toml = Copy as TOML
 profiles-reset-settings = Reset settings
 profiles-delete-confirm-msg = Delete “{ $name }”? This can't be undone.
 profiles-delete-confirm-btn = Confirm delete
+
+profiles-numbered-name = Profile { $number }

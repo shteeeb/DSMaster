@@ -342,3 +342,7 @@ platform-driver-footer-running = { $os ->
     [macos] Sistem Ayarları → Gizlilik ve Güvenlik bölümünden DSMaster'ı etkinleştirin
    *[linux] Kurulumu tamamlamak için istemde parolanızı girin
 }
+
+action-select = Seç…
+notice-tray-unavailable-minimized = Sistem tepsisi bulunamadı. Pencere küçültüldü.
+notice-reset-to-default = Varsayılan değer geri yüklendi
