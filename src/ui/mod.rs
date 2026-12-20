@@ -1366,7 +1366,11 @@ fn open_main_window(stash: BackgroundStash, show: bool, cx: &mut App) {
         if !show && cfg!(target_os = "macos") {
             let view_for_hide = view.clone();
             window.on_next_frame(move |window, cx| {
-                view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
+                view_for_hide.update(cx, |v, cx| {
+                    if v.window_ctl.window_hidden.load(Ordering::Acquire) {
+                        v.hide_to_tray(window, cx);
+                    }
+                });
             });
         }
         view
@@ -2599,6 +2603,14 @@ impl DsMasterView {
                 self.last_install_phase = None;
                 let was_vigem = self.vigem_available;
                 let (vigem, hidhide, vds) = self.recheck_drivers();
+                #[cfg(target_os = "macos")]
+                let now_installed = match kind {
+                    DriverKind::HidHide => crate::drivers::input_monitoring_granted(),
+                    DriverKind::VigemBus | DriverKind::UsbipWin2 => {
+                        crate::drivers::accessibility_granted()
+                    }
+                };
+                #[cfg(not(target_os = "macos"))]
                 let now_installed = match kind {
                     // Every Linux setup button installs the same permissions.
                     _ if cfg!(target_os = "linux") => vigem && hidhide && vds,
