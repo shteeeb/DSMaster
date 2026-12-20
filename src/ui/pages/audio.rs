@@ -170,7 +170,12 @@ impl DsMasterView {
 
         let mut virtual_audio_card = SpSection::new(platform_text::AUDIO_DEVICE_CARD_TITLE);
 
-        if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
+        if cfg!(target_os = "macos") {
+            virtual_audio_card = virtual_audio_card.child(
+                SpInlineAlert::new("Unavailable on macOS", StatusTone::Informative)
+                    .body(platform_text::AUDIO_DEVICE_REQUIREMENT),
+            );
+        } else if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
             virtual_audio_card = virtual_audio_card.child(
                 SpInlineAlert::new("Virtual audio driver required", StatusTone::Informative)
                     .body(platform_text::AUDIO_DEVICE_REQUIREMENT)
@@ -229,6 +234,7 @@ impl DsMasterView {
                     "Enable DualSense speaker",
                     SpSwitch::new("va-speaker-toggle", profile.virtual_speaker_device)
                         .emphasized(true)
+                        .disabled(cfg!(target_os = "macos"))
                         .on_change({
                             let view = view_weak.clone();
                             move |checked, _, cx| {
@@ -297,6 +303,7 @@ impl DsMasterView {
                     "Enable DualSense microphone",
                     SpSwitch::new("va-mic-toggle", profile.virtual_mic_device)
                         .emphasized(true)
+                        .disabled(cfg!(target_os = "macos"))
                         .on_change({
                             let view = view_weak.clone();
                             move |next_on, _, cx| {

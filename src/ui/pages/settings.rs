@@ -296,6 +296,14 @@ impl DsMasterView {
         let start_min_on = self.config.start_minimized;
         let sep_batt_tray_on = self.config.separate_battery_tray_icon;
         let startup_on = self.run_at_startup;
+        #[cfg(target_os = "macos")]
+        let (macos_input_ok, macos_ax_ok) = (
+            crate::drivers::input_monitoring_granted(),
+            crate::drivers::accessibility_granted(),
+        );
+        #[cfg(target_os = "macos")]
+        let all_drivers_ok = macos_input_ok && macos_ax_ok;
+        #[cfg(not(target_os = "macos"))]
         let all_drivers_ok =
             self.vigem_available && self.hidhide_available && self.vds_available;
 
@@ -757,7 +765,12 @@ impl DsMasterView {
                     format!("Refreshing {} status…", kind.display_name())
                 }
             };
-            Some(SpInlineAlert::new("Installing driver", StatusTone::Informative).body(msg))
+            let alert_title = if cfg!(windows) {
+                "Installing driver"
+            } else {
+                "Setting up permissions"
+            };
+            Some(SpInlineAlert::new(alert_title, StatusTone::Informative).body(msg))
         } else if all_drivers_ok {
             None
         } else {
@@ -766,6 +779,71 @@ impl DsMasterView {
                     .body(platform_text::DRIVERS_MISSING_HINT),
             )
         };
+
+        #[cfg(target_os = "macos")]
+        let driver_rows = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                SpSettingRow::new(
+                    platform_text::HIDHIDE_ROW_TITLE,
+                    driver_row_control(DriverKind::HidHide, macos_input_ok, "drv-inst-hidhide"),
+                )
+                .description(platform_text::HIDHIDE_ROW_DESC),
+            )
+            .child(
+                SpSettingRow::new(
+                    platform_text::VIGEM_ROW_TITLE,
+                    driver_row_control(DriverKind::VigemBus, macos_ax_ok, "drv-inst-vigem"),
+                )
+                .description(platform_text::VIGEM_ROW_DESC),
+            )
+            .child(
+                SpSettingRow::new(
+                    platform_text::VDS_ROW_TITLE,
+                    SpStatusLight::new("Not supported", StatusTone::Neutral),
+                )
+                .description(platform_text::VDS_ROW_DESC),
+            );
+        #[cfg(not(target_os = "macos"))]
+        let driver_rows = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                SpSettingRow::new(
+                    platform_text::VIGEM_ROW_TITLE,
+                    driver_row_control(
+                        DriverKind::VigemBus,
+                        self.vigem_available,
+                        "drv-inst-vigem",
+                    ),
+                )
+                .description(platform_text::VIGEM_ROW_DESC),
+            )
+            .child(
+                SpSettingRow::new(
+                    platform_text::HIDHIDE_ROW_TITLE,
+                    driver_row_control(
+                        DriverKind::HidHide,
+                        self.hidhide_available,
+                        "drv-inst-hidhide",
+                    ),
+                )
+                .description(platform_text::HIDHIDE_ROW_DESC),
+            )
+            .child(
+                SpSettingRow::new(
+                    platform_text::VDS_ROW_TITLE,
+                    driver_row_control(
+                        DriverKind::UsbipWin2,
+                        self.vds_available,
+                        "drv-inst-usbip",
+                    ),
+                )
+                .description(platform_text::VDS_ROW_DESC),
+            );
 
         let drivers_card = SpSection::new(platform_text::DRIVERS_CARD_TITLE)
             .action(
@@ -788,43 +866,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        SpSettingRow::new(
-                            platform_text::VIGEM_ROW_TITLE,
-                            driver_row_control(
-                                DriverKind::VigemBus,
-                                self.vigem_available,
-                                "drv-inst-vigem",
-                            ),
-                        )
-                        .description(platform_text::VIGEM_ROW_DESC),
-                    )
-                    .child(
-                        SpSettingRow::new(
-                            platform_text::HIDHIDE_ROW_TITLE,
-                            driver_row_control(
-                                DriverKind::HidHide,
-                                self.hidhide_available,
-                                "drv-inst-hidhide",
-                            ),
-                        )
-                        .description(platform_text::HIDHIDE_ROW_DESC),
-                    )
-                    .child(
-                        SpSettingRow::new(
-                            platform_text::VDS_ROW_TITLE,
-                            driver_row_control(
-                                DriverKind::UsbipWin2,
-                                self.vds_available,
-                                "drv-inst-usbip",
-                            ),
-                        )
-                        .description(platform_text::VDS_ROW_DESC),
-                    )
+                driver_rows
                     .child(SpDivider::horizontal())
                     .child(
                         SpSettingRow::new(
