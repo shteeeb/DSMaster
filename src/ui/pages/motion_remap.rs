@@ -8,6 +8,7 @@ use crate::engine::profile::{
     ButtonAction, GyroAimMode, GyroOutputMode, MAX_MACRO_STEPS, MOD_ALT, MOD_CTRL, MOD_SHIFT,
     MediaKey, RemappableButton, format_key_combo,
 };
+use crate::i18n::{t, t_args, t_args_str, t_str};
 use crate::ui::platform_text;
 use crate::ui::remap_diagram::{RemapDiagramProps, RemapSelectHandler, render_remap_diagram};
 use crate::ui::spectrum::motion::{BASE_MS, enter_slide, pulse_while};
@@ -33,9 +34,9 @@ impl DsMasterView {
 
         let custom_count = profile.button_map.custom_count() + profile.action_map.custom_count();
         let remap_tab_label = if custom_count > 0 {
-            format!("Button Remap ({custom_count})")
+            t_args_str("motion-tab-remap-count", &[("count", custom_count.into())])
         } else {
-            "Button Remap".to_owned()
+            t_str("motion-tab-remap")
         };
 
         let tab_idx = match self.motion_tab {
@@ -45,7 +46,7 @@ impl DsMasterView {
         let tabs = SpTabs::new(
             "mr-sub-tabs",
             vec![
-                SpTabItem::new("Gyro & Touchpad"),
+                SpTabItem::new(t("motion-tab-gyro")),
                 SpTabItem::new(remap_tab_label),
             ],
         )
@@ -85,8 +86,8 @@ impl DsMasterView {
                     .justify_between()
                     .gap_4()
                     .child(page_header(
-                        "Motion & button remap",
-                        "Tune gyro aiming, touchpad mouse, Flick Stick, button remapping, macros, and turbo",
+                        t("motion-title"),
+                        t("motion-subtitle"),
                         &theme,
                     ))
                     .when(self.motion_tab == MotionRemapTab::GyroTouchpad, |d| {
@@ -178,7 +179,7 @@ impl DsMasterView {
 
         let gyro_dz_slider = self.render_sp_slider(
             "mr-gyro-dz-slider",
-            "Gyro deadzone",
+            t("motion-gyro-dz"),
             format!("{:.1}°/s", profile.gyro_deadzone),
             (profile.gyro_deadzone / MAX_GYRO_DZ).clamp(0.0, 1.0),
             0.2 / MAX_GYRO_DZ,
@@ -191,7 +192,7 @@ impl DsMasterView {
         let gyro_axes_group = SpActionGroup::new()
             .child(
                 SpActionButton::new("mr-gy-yaw")
-                    .label("Yaw")
+                    .label(t("motion-gyro-yaw"))
                     .selected(profile.gyro_use_yaw)
                     .disabled(!gyro_enabled)
                     .on_click({
@@ -207,7 +208,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("mr-gy-roll")
-                    .label("Roll")
+                    .label(t("motion-gyro-roll"))
                     .selected(profile.gyro_use_roll)
                     .disabled(!gyro_enabled)
                     .on_click({
@@ -223,7 +224,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("mr-gy-invx")
-                    .label("Invert X")
+                    .label(t("sticks-invert-x"))
                     .selected(profile.gyro_invert_x)
                     .disabled(!gyro_enabled)
                     .on_click({
@@ -239,7 +240,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("mr-gy-invy")
-                    .label("Invert Y")
+                    .label(t("sticks-invert-y"))
                     .selected(profile.gyro_invert_y)
                     .disabled(!gyro_enabled)
                     .on_click({
@@ -285,12 +286,12 @@ impl DsMasterView {
                     )),
             );
 
-        let gyro_card = SpSection::new("Gyro aiming & IMU")
+        let gyro_card = SpSection::new(t("motion-gyro-card"))
             .action(SpStatusLight::new(
                 if gyro_enabled {
                     profile.gyro_mode.label()
                 } else {
-                    "Off"
+                    t("state-off")
                 },
                 if gyro_enabled {
                     StatusTone::Positive
@@ -299,12 +300,12 @@ impl DsMasterView {
                 },
             ))
             .child(
-                SpSettingRow::new("Activation mode", gyro_mode_picker)
-                    .description("Choose when controller motion drives aim"),
+                SpSettingRow::new(t("motion-gyro-mode"), gyro_mode_picker)
+                    .description(t("motion-gyro-mode-desc")),
             )
             .child(
-                SpSettingRow::new("Map gyro to", gyro_out_seg)
-                    .description("Route gyro deltas to desktop mouse or virtual right stick"),
+                SpSettingRow::new(t("motion-gyro-output"), gyro_out_seg)
+                    .description(t("motion-gyro-output-desc")),
             )
             .child(SpDivider::horizontal())
             .child(
@@ -321,14 +322,14 @@ impl DsMasterView {
                             } else {
                                 theme.text_muted
                             }))
-                            .child("Gyro sensitivity"),
+                            .child(t("motion-gyro-sens")),
                     )
                     .child(gyro_sens_seg),
             )
             .child(gyro_dz_slider)
             .child(
-                SpSettingRow::new("Axes & inversion", gyro_axes_group)
-                    .description("Select yaw/roll steering axes and optional inversion"),
+                SpSettingRow::new(t("motion-gyro-axes"), gyro_axes_group)
+                    .description(t("motion-gyro-axes-desc")),
             )
             .child(SpDivider::horizontal())
             .child(imu_readout);
@@ -363,7 +364,7 @@ impl DsMasterView {
         let tp_gestures = SpActionGroup::new()
             .child(
                 SpActionButton::new("mr-tp-scroll")
-                    .label("2-finger scroll")
+                    .label(t("motion-tp-scroll"))
                     .selected(profile.touchpad_scroll)
                     .disabled(!tp_enabled)
                     .on_click({
@@ -379,7 +380,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("mr-tp-tap")
-                    .label("Tap to click")
+                    .label(t("motion-tp-tap"))
                     .selected(profile.touchpad_tap_to_click)
                     .disabled(!tp_enabled)
                     .on_click({
@@ -395,7 +396,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("mr-tp-split")
-                    .label("Split L/R click")
+                    .label(t("motion-tp-split"))
                     .selected(profile.touchpad_split_click)
                     .disabled(!tp_enabled)
                     .on_click({
@@ -410,7 +411,7 @@ impl DsMasterView {
                     }),
             );
 
-        let touchpad_card = SpSection::new("Touchpad mouse")
+        let touchpad_card = SpSection::new(t("motion-tp-card"))
             .action(
                 SpSwitch::new("mr-tp-sw", tp_enabled)
                     .emphasized(true)
@@ -430,7 +431,7 @@ impl DsMasterView {
                 div()
                     .text_xs()
                     .text_color(color(theme.text_muted))
-                    .child("Use the DualSense touchpad as a precision desktop trackpad"),
+                    .child(t("motion-tp-desc")),
             )
             .child(
                 div()
@@ -446,7 +447,7 @@ impl DsMasterView {
                             } else {
                                 theme.text_muted
                             }))
-                            .child("Pointer sensitivity"),
+                            .child(t("motion-tp-sens")),
                     )
                     .child(tp_sens_seg),
             )
@@ -464,7 +465,7 @@ impl DsMasterView {
                             } else {
                                 theme.text_muted
                             }))
-                            .child("Gestures"),
+                            .child(t("motion-tp-gestures")),
                     )
                     .child(tp_gestures),
             );
@@ -534,18 +535,18 @@ impl DsMasterView {
                     }),
             );
 
-        let fs_speed_opts: [(&str, u16); 3] = [
-            ("Snappy (40ms)", 40),
-            ("Fast (80ms)", 80),
-            ("Smooth (130ms)", 130),
+        let fs_speed_opts: [(SharedString, u16); 3] = [
+            (t("motion-fs-speed-snappy"), 40),
+            (t("motion-fs-speed-fast"), 80),
+            (t("motion-fs-speed-smooth"), 130),
         ];
         let fs_speed_idx = fs_speed_opts
             .iter()
-            .position(|&(_, ms)| profile.flick_stick_flick_ms == ms)
+            .position(|(_, ms)| profile.flick_stick_flick_ms == *ms)
             .unwrap_or(1);
         let fs_speed_seg = SpSegmentedControl::new(
             "mr-fs-speed-seg",
-            fs_speed_opts.iter().map(|&(lbl, _)| lbl).collect(),
+            fs_speed_opts.iter().map(|(lbl, _)| lbl.clone()).collect(),
         )
         .selected(fs_speed_idx)
         .disabled(!fs_on)
@@ -553,7 +554,8 @@ impl DsMasterView {
         .on_select({
             let view = view_weak.clone();
             move |idx, _, cx| {
-                if let Some(&(_, ms)) = fs_speed_opts.get(idx) {
+                if let Some((_, ms)) = fs_speed_opts.get(idx) {
+                    let ms = *ms;
                     let _ = view.update(cx, |this, cx| {
                         let s = this.config.settings_mut_for(this.edit_mac());
                         s.flick_stick_enabled = true;
@@ -590,7 +592,7 @@ impl DsMasterView {
             }
         });
 
-        let mut flick_card = SpSection::new("Flick Stick (right stick)")
+        let mut flick_card = SpSection::new(t("motion-fs-card"))
             .action(
                 SpSwitch::new("mr-fs-sw", fs_on)
                     .emphasized(true)
@@ -610,7 +612,7 @@ impl DsMasterView {
                 div()
                     .text_xs()
                     .text_color(color(theme.text_muted))
-                    .child("Snap-turn camera to stick angle & sweep smoothly via mouse (centers virtual R-stick)"),
+                    .child(t("motion-fs-desc")),
             );
 
         if fs_on
@@ -618,9 +620,9 @@ impl DsMasterView {
                 || profile.gyro_mode == GyroAimMode::Off)
         {
             let warn_msg = if profile.gyro_output != GyroOutputMode::Mouse {
-                "Gyro is not mapped to Mouse — Flick Stick only turns horizontally; map gyro to Mouse for vertical aiming."
+                t("motion-fs-warn-mouse")
             } else {
-                "Gyro aim is Off — Flick Stick only turns horizontally; enable Gyro (Always On) for vertical aiming."
+                t("motion-fs-warn-off")
             };
             flick_card = flick_card.child(SpInlineAlert::new(warn_msg, StatusTone::Notice));
         }
@@ -645,7 +647,7 @@ impl DsMasterView {
                                     } else {
                                         theme.text_muted
                                     }))
-                                    .child("360° turn counts"),
+                                    .child(t("motion-fs-turn-counts")),
                             )
                             .child(
                                 div()
@@ -683,7 +685,7 @@ impl DsMasterView {
                             } else {
                                 theme.text_muted
                             }))
-                            .child("Flick speed"),
+                            .child(t("motion-fs-flick-speed")),
                     )
                     .child(fs_speed_seg),
             )
@@ -701,7 +703,7 @@ impl DsMasterView {
                             } else {
                                 theme.text_muted
                             }))
-                            .child("Engage threshold"),
+                            .child(t("motion-fs-threshold")),
                     )
                     .child(fs_thresh_seg),
             );
@@ -774,9 +776,9 @@ impl DsMasterView {
             .gap_3()
             .child(SpStatusLight::new(
                 if custom_count == 0 {
-                    "1:1 default".to_owned()
+                    t_str("motion-remap-default-badge")
                 } else {
-                    format!("{custom_count} customized")
+                    t_args_str("motion-remap-custom-badge", &[("count", custom_count.into())])
                 },
                 if custom_count == 0 {
                     StatusTone::Neutral
@@ -786,7 +788,7 @@ impl DsMasterView {
             ))
             .child(
                 SpActionButton::new("mr-map-reset-all")
-                    .label("Reset all")
+                    .label(t("motion-remap-reset-all"))
                     .small()
                     .disabled(custom_count == 0)
                     .on_click({
@@ -803,14 +805,14 @@ impl DsMasterView {
                     }),
             );
 
-        let diagram_card = SpSection::new("Interactive DualSense remap")
+        let diagram_card = SpSection::new(t("motion-remap-card"))
             .action(diagram_header_action)
             .child(diagram)
             .child(
                 div()
                     .text_xs()
                     .text_color(color(theme.text_muted))
-                    .child("Click any callout or physical button on the DualSense to edit its gamepad output, hotkey, media key, or macro. Live presses highlight in green."),
+                    .child(t("motion-remap-hint")),
             );
 
         // 2. Binding Inspector card (always anchored to the active button so layout never jumps)
@@ -863,18 +865,18 @@ impl DsMasterView {
             div().flex_shrink_0().child(
                 SpActionButton::new("mr-tb-listen")
                     .label(if turbo_capturing {
-                        "Press a button…"
+                        t("motion-turbo-listening")
                     } else {
-                        "Press to select"
+                        t("motion-turbo-listen")
                     })
                     .selected(turbo_capturing)
                     .disabled(!snap.active && !turbo_capturing)
                     .tooltip(text_tooltip(if turbo_capturing {
-                        "Press a button on your controller, or click / press Esc to cancel"
+                        t("motion-turbo-tip-listening")
                     } else if snap.active {
-                        "Press the button you want on your controller"
+                        t("motion-turbo-tip-ready")
                     } else {
-                        "Connect a controller to select a button by pressing it"
+                        t("motion-turbo-tip-disconnected")
                     }))
                     .on_click({
                         let view = view_weak.clone();
@@ -911,10 +913,10 @@ impl DsMasterView {
                 }
             });
 
-        let mut turbo_card = SpSection::new("Turbo & hardware")
+        let mut turbo_card = SpSection::new(t("motion-turbo-card"))
             .action(
                 SpSwitch::new("mr-turbo-sw", profile.turbo.enabled)
-                    .label("Turbo")
+                    .label(t("motion-turbo-label"))
                     .emphasized(true)
                     .on_change({
                         let view = view_weak.clone();
@@ -931,7 +933,7 @@ impl DsMasterView {
             )
             .child(
                 SpSettingRow::new(
-                    "Target button",
+                    t("motion-turbo-target"),
                     div()
                         .flex()
                         .items_center()
@@ -939,17 +941,17 @@ impl DsMasterView {
                         .child(turbo_picker)
                         .child(turbo_listen_btn),
                 )
-                .description("Pulse the selected button at a fixed rate while held"),
+                .description(t("motion-turbo-target-desc")),
             )
             .child(SpDivider::horizontal())
             .child(
-                SpSettingRow::new("Pulse rate", rate_seg)
-                    .description("Repetition frequency sent to the virtual controller"),
+                SpSettingRow::new(t("motion-turbo-rate"), rate_seg)
+                    .description(t("motion-turbo-rate-desc")),
             )
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    platform_text::SYS_MIC_TOGGLE_TITLE,
+                    platform_text::sys_mic_toggle_title(),
                     SpSwitch::new("mr-win-mic-sw", profile.mic_button_controls_windows_mic)
                         .emphasized(true)
                         .on_change({
@@ -977,12 +979,12 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description(platform_text::SYS_MIC_TOGGLE_DESC),
+                .description(platform_text::sys_mic_toggle_desc()),
             );
 
         if profile.turbo.enabled && profile.emulation == EmulationMode::None {
             turbo_card = turbo_card.child(SpInlineAlert::new(
-                "Enable Xbox 360, DualShock 4, or DualSense emulation for games to receive Turbo pulses.",
+                t("motion-turbo-emu-warn"),
                 StatusTone::Notice,
             ));
         }
@@ -1012,7 +1014,7 @@ impl DsMasterView {
         if cur_dst != src || !cur_act.is_none() {
             header_actions = header_actions.child(
                 SpActionButton::new("mr-dst-reset-one")
-                    .label("Reset button")
+                    .label(t("motion-inspector-reset-btn"))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -1031,7 +1033,10 @@ impl DsMasterView {
         if cur_dst != src && cur_dst != RemappableButton::None {
             header_actions = header_actions.child(
                 SpActionButton::new("mr-dst-swap")
-                    .label(format!("Swap with {}", cur_dst.label()))
+                    .label(t_args(
+                        "motion-inspector-swap",
+                        &[("button", cur_dst.label().into())],
+                    ))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -1048,13 +1053,13 @@ impl DsMasterView {
             );
         }
 
-        let title = format!("Binding inspector — {}", src.label());
+        let title = t_args("motion-inspector-title", &[("button", src.label().into())]);
 
         if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
             return SpSection::new(title)
                 .action(header_actions)
                 .child(SpInlineAlert::new(
-                    platform_text::SYS_MIC_LOCKED_INFO,
+                    platform_text::sys_mic_locked_info(),
                     StatusTone::Informative,
                 ));
         }
@@ -1068,13 +1073,13 @@ impl DsMasterView {
             }
             dst_options.push(dst);
         }
-        let dst_labels: Vec<&'static str> = dst_options
+        let dst_labels: Vec<SharedString> = dst_options
             .iter()
             .map(|&b| {
                 if b == RemappableButton::None {
-                    "Disabled (Off)"
+                    t("motion-inspector-disabled-off")
                 } else {
-                    b.label()
+                    SharedString::from(b.label())
                 }
             })
             .collect();
@@ -1117,9 +1122,9 @@ impl DsMasterView {
                     SpButton::new(
                         "mr-act-rec",
                         if recording_single {
-                            platform_text::HOTKEY_RECORD_PROMPT
+                            platform_text::hotkey_record_prompt()
                         } else {
-                            "Record hotkey"
+                            t("motion-inspector-record-hk")
                         },
                     )
                     .accent()
@@ -1151,7 +1156,11 @@ impl DsMasterView {
             hotkey_bar = hotkey_bar
                 .child(
                     SpActionButton::new("mr-act-hold")
-                        .label(if hold { "Mode: Hold" } else { "Mode: Tap" })
+                        .label(if hold {
+                            t("motion-inspector-mode-hold")
+                        } else {
+                            t("motion-inspector-mode-tap")
+                        })
                         .selected(hold)
                         .on_click({
                             let view = view_weak.clone();
@@ -1172,7 +1181,7 @@ impl DsMasterView {
                 )
                 .child(
                     SpActionButton::new("mr-act-test")
-                        .label("Test")
+                        .label(t("motion-inspector-test"))
                         .on_click(move |_, _| {
                             send_combo_tap(vk, modifiers);
                         }),
@@ -1182,7 +1191,7 @@ impl DsMasterView {
         if !cur_act.is_none() {
             hotkey_bar = hotkey_bar.child(
                 SpActionButton::new("mr-act-clear")
-                    .label("Clear action")
+                    .label(t("motion-inspector-clear-action"))
                     .on_click({
                         let view = view_weak.clone();
                         move |_, cx| {
@@ -1289,7 +1298,7 @@ impl DsMasterView {
                     .collect();
                 parts.join(" → ")
             }
-            _ => "No macro steps — click + Record step to chain keys".to_owned(),
+            _ => t_str("motion-inspector-macro-empty"),
         };
 
         let delay_opts: [u16; 4] = [25, 50, 100, 250];
@@ -1322,9 +1331,9 @@ impl DsMasterView {
                     SpButton::new(
                         "mr-macro-add",
                         if recording_macro {
-                            platform_text::MACRO_STEP_RECORD_PROMPT
+                            platform_text::macro_step_record_prompt()
                         } else {
-                            "+ Record step"
+                            t("motion-inspector-macro-add")
                         },
                     )
                     .secondary()
@@ -1353,7 +1362,7 @@ impl DsMasterView {
         {
             macro_controls = macro_controls.child(
                 SpActionButton::new("mr-macro-pop")
-                    .label("Undo step")
+                    .label(t("motion-inspector-macro-undo"))
                     .on_click({
                         let view = view_weak.clone();
                         move |_, cx| {
@@ -1381,13 +1390,18 @@ impl DsMasterView {
         SpSection::new(title)
             .action(header_actions)
             .child(
-                SpSettingRow::new("Gamepad output", dst_picker).description(if cur_dst == src {
-                    "Passes through as its native button".to_owned()
-                } else if cur_dst == RemappableButton::None {
-                    "Disabled on the virtual controller".to_owned()
-                } else {
-                    format!("Remapped to {}", cur_dst.label())
-                }),
+                SpSettingRow::new(t("motion-inspector-gamepad-out"), dst_picker).description(
+                    if cur_dst == src {
+                        t("motion-inspector-out-native")
+                    } else if cur_dst == RemappableButton::None {
+                        t("motion-inspector-out-disabled")
+                    } else {
+                        t_args(
+                            "motion-inspector-out-remapped",
+                            &[("button", cur_dst.label().into())],
+                        )
+                    },
+                ),
             )
             .child(SpDivider::horizontal())
             .child(
@@ -1406,7 +1420,7 @@ impl DsMasterView {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(theme.text_primary))
-                                    .child("Keyboard, media & macro action"),
+                                    .child(t("motion-inspector-kb-section")),
                             )
                             .child(
                                 div()
@@ -1426,7 +1440,7 @@ impl DsMasterView {
                             .text_xs()
                             .text_color(color(theme.text_muted))
                             .pt_1()
-                            .child("Quick hotkeys (Discord mute/deafen, F13–F16, capture, modifiers)"),
+                            .child(t("motion-inspector-quick-hk")),
                     )
                     .child(quick_hk_row)
                     .child(
@@ -1434,7 +1448,7 @@ impl DsMasterView {
                             .text_xs()
                             .text_color(color(theme.text_muted))
                             .pt_1()
-                            .child("Media keys"),
+                            .child(t("motion-inspector-media-keys")),
                     )
                     .child(media_row),
             )
@@ -1449,7 +1463,7 @@ impl DsMasterView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Macro sequence"),
+                            .child(t("motion-inspector-macro-seq")),
                     )
                     .child(
                         div()

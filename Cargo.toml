@@ -20,6 +20,7 @@ arc-swap = "1.9"
 bitflags = "2"
 crc32fast = "1.5"
 crossbeam-channel = "0.5"
+fluent-bundle = "0.16"
 gpui = { version = "0.2.2", default-features = false }
 # Frame type for GPUI `RenderImage`s, plus PNG/JPEG decoding for the 3D model's textures
 # (both codecs are already in GPUI's tree).
@@ -30,11 +31,13 @@ resvg = "0.45.1"
 rusty-opus = "1.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sys-locale = "0.3"
 thiserror = "2"
 tiny-skia = "0.11.4"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+unic-langid = "0.9"
 
 
 [target.'cfg(windows)'.dependencies]

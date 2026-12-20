@@ -3,6 +3,7 @@ use std::rc::Rc;
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::engine::profile::{GyroAimMode, LightbarMode, TriggerPreset};
+use crate::i18n::{t, t_args, t_args_str, t_str};
 use crate::ui::spectrum::{
     SpActionButton, SpButton, SpColorPreview, SpColorSlider, SpDivider, SpPicker, SpSection,
     SpSegmentedControl, SpSettingRow, SpSwatch, SpSwitch,
@@ -77,7 +78,7 @@ impl DsMasterView {
         let trig_dz_pct = (profile.triggers.deadzone as f32 * 100.0 / 255.0).round() as u32;
         let trig_dz_slider = self.render_sp_slider(
             "qs-trig-dz-slider",
-            "Trigger deadzone",
+            t("overview-trigger-deadzone"),
             format!("{trig_dz_pct}%"),
             (trig_dz_pct as f32 / MAX_TRIGGER_DZ_PCT).clamp(0.0, 1.0),
             1.0 / MAX_TRIGGER_DZ_PCT,
@@ -89,12 +90,10 @@ impl DsMasterView {
 
         let hair_on = profile.triggers.hair_trigger < 255;
         let hair_desc = if hair_on {
-            format!(
-                "Full pull reached at {}% travel",
-                (profile.triggers.hair_trigger as f32 * 100.0 / 255.0).round() as u32
-            )
+            let pct = (profile.triggers.hair_trigger as f32 * 100.0 / 255.0).round() as u32;
+            t_args_str("overview-hair-trigger-active", &[("percent", pct.into())])
         } else {
-            "Full trigger travel required (100%)".to_owned()
+            t_str("overview-hair-trigger-full")
         };
 
         let triggers_action = div()
@@ -106,7 +105,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(theme.text_muted))
-                        .child("Passthrough"),
+                        .child(t("emu-passthrough")),
                 )
             })
             .child(
@@ -125,7 +124,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpButton::new("qs-open-triggers", "Triggers →")
+                SpButton::new("qs-open-triggers", t("overview-triggers-link"))
                     .quiet()
                     .small()
                     .on_click({
@@ -139,27 +138,31 @@ impl DsMasterView {
                     }),
             );
 
-        let triggers_card = SpSection::new("Adaptive triggers & haptics")
+        let triggers_card = SpSection::new(t("overview-triggers-card"))
             .action(triggers_action)
             .child(
-                SpSettingRow::new("L2 trigger", l2_picker).description(if profile.override_triggers {
-                    trigger_preset_desc(profile.left_trigger_preset)
-                } else {
-                    "Native resistance — pick a preset to enable override"
-                }),
+                SpSettingRow::new(t("overview-l2-trigger"), l2_picker).description(
+                    if profile.override_triggers {
+                        trigger_preset_desc(profile.left_trigger_preset)
+                    } else {
+                        t("overview-native-resistance-hint")
+                    },
+                ),
             )
             .child(
-                SpSettingRow::new("R2 trigger", r2_picker).description(if profile.override_triggers {
-                    trigger_preset_desc(profile.right_trigger_preset)
-                } else {
-                    "Native resistance — pick a preset to enable override"
-                }),
+                SpSettingRow::new(t("overview-r2-trigger"), r2_picker).description(
+                    if profile.override_triggers {
+                        trigger_preset_desc(profile.right_trigger_preset)
+                    } else {
+                        t("overview-native-resistance-hint")
+                    },
+                ),
             )
             .child(SpDivider::horizontal())
             .child(trig_dz_slider)
             .child(
                 SpSettingRow::new(
-                    "Hair trigger",
+                    t("overview-hair-trigger"),
                     SpSwitch::new("qs-hair-trig-sw", hair_on)
                         .emphasized(true)
                         .on_change({
@@ -186,21 +189,21 @@ impl DsMasterView {
                     .flex_col()
                     .gap_2()
                     .child(meter_row_with_width(
-                        "L2 pull",
+                        t("overview-l2-pull"),
                         56.0,
                         s.l2_analog,
                         theme.accent_default,
                         &theme,
                     ))
                     .child(meter_row_with_width(
-                        "R2 pull",
+                        t("overview-r2-pull"),
                         56.0,
                         s.r2_analog,
                         theme.accent_default,
                         &theme,
                     ))
                     .child(meter_row_with_width(
-                        "Motors",
+                        t("overview-motors"),
                         56.0,
                         s.rumble_large.max(s.rumble_small),
                         theme.notice,
@@ -244,11 +247,11 @@ impl DsMasterView {
         };
         let active_lb_hex = rgb_to_u32(active_lb_rgb);
         let active_lb_label = if !profile.override_lightbar {
-            "Native".to_owned()
+            t_str("overview-lightbar-native")
         } else if !custom_color_active {
-            profile.lightbar_mode.label().to_owned()
+            profile.lightbar_mode.label().to_string()
         } else if active_lb_hex == 0 {
-            "Off".to_owned()
+            t_str("state-off")
         } else {
             format!(
                 "#{:02X}{:02X}{:02X}",
@@ -314,7 +317,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(theme.text_muted))
-                        .child("Passthrough"),
+                        .child(t("emu-passthrough")),
                 )
             })
             .child(
@@ -333,7 +336,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpButton::new("qs-open-lighting", "Lighting →")
+                SpButton::new("qs-open-lighting", t("overview-lighting-link"))
                     .quiet()
                     .small()
                     .on_click({
@@ -349,12 +352,13 @@ impl DsMasterView {
 
         let gyro_on = profile.gyro_mode != GyroAimMode::Off;
         let gyro_desc = if gyro_on {
-            format!("Active mode: {}", profile.gyro_mode.label())
+            let mode_lbl = profile.gyro_mode.label();
+            t_args_str("overview-gyro-active-mode", &[("mode", mode_lbl.as_ref().into())])
         } else {
-            "Hold L2 to aim with controller motion".to_owned()
+            t_str("overview-gyro-inactive-desc")
         };
 
-        let lighting_card = SpSection::new("Lightbar, touchpad & gyro")
+        let lighting_card = SpSection::new(t("overview-lighting-card"))
             .action(lighting_action)
             .child(
                 div()
@@ -377,7 +381,7 @@ impl DsMasterView {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(color(theme.text_secondary))
-                                            .child("Lightbar color"),
+                                            .child(t("overview-lightbar-color")),
                                     )
                                     .child(
                                         SpColorPreview::new(
@@ -409,7 +413,10 @@ impl DsMasterView {
                                     .text_xs()
                                     .font_family(FONT_MONO)
                                     .text_color(color(theme.text_muted))
-                                    .child(format!("Hue {:.0}°", self.picker_hsv.0.round())),
+                                    .child(t_args(
+                                        "overview-hue-deg",
+                                        &[("deg", (self.picker_hsv.0.round() as i32).into())],
+                                    )),
                             ),
                     )
                     .child(swatch_row)
@@ -425,14 +432,14 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Effect mode"),
+                            .child(t("overview-effect-mode")),
                     )
                     .child(mode_seg),
             )
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    "Touchpad mouse",
+                    t("overview-touchpad-mouse"),
                     SpSwitch::new("qs-tpmouse", profile.touchpad_mouse)
                         .emphasized(true)
                         .on_change({
@@ -447,17 +454,17 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description("Use the DualSense touchpad as a desktop pointer"),
+                .description(t("overview-touchpad-mouse-desc")),
             )
             .child(
                 SpSettingRow::new(
-                    "Gyro aim",
+                    t("overview-gyro-aim"),
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(
-                            SpButton::new("qs-open-motion", "Motion →")
+                            SpButton::new("qs-open-motion", t("overview-motion-link"))
                                 .quiet()
                                 .small()
                                 .on_click({
@@ -500,8 +507,8 @@ impl DsMasterView {
             .justify_between()
             .gap_3()
             .child(page_header(
-                "Overview",
-                "Quick access to adaptive triggers, lightbar, touchpad, and gyro controls",
+                t("overview-title"),
+                t("overview-subtitle"),
                 &theme,
             ))
             .child(
@@ -512,11 +519,9 @@ impl DsMasterView {
                     .child(self.render_raw_output_toggle(cx))
                     .child(
                         SpActionButton::new("qs-reset-overrides")
-                            .label("Reset overrides")
+                            .label(t("overview-reset-overrides"))
                             .disabled(!profile.override_triggers && !profile.override_lightbar)
-                            .tooltip(text_tooltip(
-                                "Leave adaptive triggers and lightbar untouched",
-                            ))
+                            .tooltip(text_tooltip(t("overview-reset-overrides-tip")))
                             .on_click({
                                 let view = view_weak.clone();
                                 move |_, cx| {

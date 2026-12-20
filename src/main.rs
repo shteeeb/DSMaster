@@ -9,6 +9,7 @@ mod drivers;
 mod emu;
 mod engine;
 mod hid;
+pub(crate) mod i18n;
 pub(crate) mod perf;
 mod protocol;
 #[cfg_attr(target_os = "linux", path = "startup_linux.rs")]
@@ -170,6 +171,7 @@ fn main() {
     let hidhide_available = HidHideManager::is_available();
     let vds_available = is_usbip_win2_installed();
     let initial_config = load_config();
+    i18n::init(initial_config.language.as_deref());
     let start_hidden = initial_config.work_in_background && initial_config.start_minimized;
     let mut engine_opt = Some(Engine::start(initial_config.clone()).map_err(|e| e.to_string()));
 

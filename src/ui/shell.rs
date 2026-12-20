@@ -23,6 +23,7 @@ use crate::drivers::{DriverInstallJob, DriverInstallPhase, DriverKind};
 use crate::emu::EmulationMode;
 use crate::engine::session::is_low_battery_alert;
 use crate::engine::{Engine, TelemetrySnapshot};
+use crate::i18n::{t, t_args, t_args_str, t_str};
 use crate::protocol::{BatteryStatus, Transport};
 use crate::updater::{CURRENT_VERSION, open_release_url};
 
@@ -36,17 +37,17 @@ pub(super) fn format_session_duration(secs: u32) -> String {
     }
 }
 
-pub(super) fn format_audio_route(snap: &TelemetrySnapshot) -> &'static str {
+pub(super) fn format_audio_route(snap: &TelemetrySnapshot) -> String {
     if snap.bt_audio_streaming {
-        "BT Audio"
+        t_str("audio-route-bt-audio")
     } else if snap.bt_haptics_streaming {
-        "BT Haptics"
+        t_str("audio-route-bt-haptics")
     } else if snap.headphone_connected {
-        "Headset"
+        t_str("audio-route-headset")
     } else if snap.transport == Transport::Usb {
-        "USB Audio"
+        t_str("audio-route-usb")
     } else {
-        "Idle"
+        t_str("audio-route-idle")
     }
 }
 
@@ -142,12 +143,15 @@ impl DsMasterView {
             .unwrap_or(0);
 
         let context_note = if pinned {
-            Some("Pinned".to_owned())
+            Some(t_str("toolbar-pinned"))
         } else if let [first, rest @ ..] = games {
             if rest.is_empty() {
-                Some(format!("Auto: {first}"))
+                Some(t_args_str("toolbar-auto-game", &[("game", first.as_str().into())]))
             } else {
-                Some(format!("Auto: {first} +{}", rest.len()))
+                Some(t_args_str(
+                    "toolbar-auto-games",
+                    &[("game", first.as_str().into()), ("extra", rest.len().into())],
+                ))
             }
         } else {
             None
@@ -165,7 +169,7 @@ impl DsMasterView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(color(theme.gray_700))
                     .whitespace_nowrap()
-                    .child("Profile"),
+                    .child(t("toolbar-profile")),
             )
             .child(
                 SpPicker::new("toolbar-profile-picker", profile_names)
@@ -185,7 +189,7 @@ impl DsMasterView {
                             }
                         }
                     })
-                    .footer_action("Manage profiles…", {
+                    .footer_action(t("toolbar-manage-profiles"), {
                         let view = view_weak.clone();
                         move |_, cx| {
                             let _ = view.update(cx, |this, cx| {
@@ -206,11 +210,11 @@ impl DsMasterView {
             });
 
         let vds_tip = if self.vds_available {
-            platform_text::VDS_TOOLTIP_READY
+            platform_text::vds_tooltip_ready()
         } else {
-            platform_text::VDS_TOOLTIP_MISSING
+            platform_text::vds_tooltip_missing()
         };
-        let make_emu_btn = |id: &'static str, label: &'static str, mode: EmulationMode| {
+        let make_emu_btn = |id: &'static str, label: SharedString, mode: EmulationMode| {
             SpActionButton::new(id)
                 .label(label)
                 .selected(profile.emulation == mode)
@@ -224,22 +228,22 @@ impl DsMasterView {
                 })
         };
         let emu_group = SpActionGroup::new()
-            .child(make_emu_btn("top-emu-none", "Passthrough", EmulationMode::None))
-            .child(make_emu_btn("top-emu-x360", "Xbox 360", EmulationMode::Xbox360))
+            .child(make_emu_btn("top-emu-none", t("emu-passthrough"), EmulationMode::None))
+            .child(make_emu_btn("top-emu-x360", t("emu-xbox360"), EmulationMode::Xbox360))
             .child(make_emu_btn(
                 "top-emu-ds4",
-                "DualShock 4",
+                t("emu-ds4"),
                 EmulationMode::DualShock4,
             ))
             .child(
-                make_emu_btn("top-emu-ds5", "DualSense", EmulationMode::DualSense)
+                make_emu_btn("top-emu-ds5", t("emu-dualsense"), EmulationMode::DualSense)
                     .tooltip(text_tooltip(vds_tip)),
             );
 
         let cloak_tip = if cloak_on {
-            platform_text::CLOAK_TOOLTIP_ON
+            platform_text::cloak_tooltip_on()
         } else {
-            platform_text::CLOAK_TOOLTIP_OFF
+            platform_text::cloak_tooltip_off()
         };
         let cloak_ctrl = div()
             .flex()
@@ -256,7 +260,7 @@ impl DsMasterView {
                         theme.gray_800
                     }))
                     .whitespace_nowrap()
-                    .child("Cloak"),
+                    .child(t("toolbar-cloak")),
             )
             .child(
                 SpSwitch::new("top-cloak-sw", cloak_on)
@@ -341,7 +345,7 @@ impl DsMasterView {
                         (StatusTone::Positive, theme.gray_900)
                     };
                     let batt = if charging {
-                        format!("{pct}% · Charging")
+                        t_args_str("statusbar-battery-charging", &[("percent", pct.into())])
                     } else {
                         format!("{pct}%")
                     };
@@ -349,12 +353,18 @@ impl DsMasterView {
                     let poll = if hz > 0 {
                         format!("{hz} Hz")
                     } else {
-                        "Idle".to_owned()
+                        t_str("state-idle")
                     };
-                    let audio = format_audio_route(&s).to_owned();
+                    let audio = format_audio_route(&s);
                     let session = format_session_duration(s.connected_secs);
                     let pad_suffix = if self.handles.len() > 1 {
-                        format!(" · Pad {}", self.selected_idx + 1)
+                        format!(
+                            " {}",
+                            t_args_str(
+                                "statusbar-pad-suffix",
+                                &[("index", (self.selected_idx + 1).into())]
+                            )
+                        )
                     } else {
                         String::new()
                     };
@@ -369,11 +379,11 @@ impl DsMasterView {
                     )
                 }
                 None => (
-                    "No controller · Offline".to_owned(),
+                    t_str("statusbar-no-controller"),
                     StatusTone::Neutral,
                     "—".to_owned(),
                     theme.gray_700,
-                    "Idle".to_owned(),
+                    t_str("state-idle"),
                     "—".to_owned(),
                     "—".to_owned(),
                 ),
@@ -388,7 +398,7 @@ impl DsMasterView {
             }
         });
 
-        let metric = |label: &'static str, value: String, val_col: u32, mono: bool| {
+        let metric = |label: SharedString, value: String, val_col: u32, mono: bool| {
             div()
                 .flex()
                 .items_center()
@@ -411,7 +421,7 @@ impl DsMasterView {
             .gap(px(6.0))
             .text_size(px(12.0))
             .whitespace_nowrap()
-            .child(div().text_color(color(theme.gray_700)).child("Battery"))
+            .child(div().text_color(color(theme.gray_700)).child(t("statusbar-battery")))
             .children(batt_icon)
             .child(
                 div()
@@ -448,9 +458,9 @@ impl DsMasterView {
                     .gap_x_5()
                     .gap_y_1()
                     .child(batt_metric)
-                    .child(metric("Polling rate", poll_text, theme.gray_900, true))
-                    .child(metric("Audio", audio_text, theme.gray_900, false))
-                    .child(metric("Session", session_text, theme.gray_900, true)),
+                    .child(metric(t("statusbar-polling-rate"), poll_text, theme.gray_900, true))
+                    .child(metric(t("statusbar-audio"), audio_text, theme.gray_900, false))
+                    .child(metric(t("statusbar-session"), session_text, theme.gray_900, true)),
             )
     }
 
@@ -470,7 +480,7 @@ impl DsMasterView {
             .gap_2()
             .flex_shrink_0()
             .child(
-                SpButton::new("upd-banner-notes", "Release notes")
+                SpButton::new("upd-banner-notes", t("banner-update-release-notes"))
                     .secondary()
                     .small()
                     .on_click({
@@ -491,7 +501,7 @@ impl DsMasterView {
         } else {
             actions = actions
                 .child(
-                    SpButton::new("upd-banner-install", "Update & restart")
+                    SpButton::new("upd-banner-install", t("banner-update-install"))
                         .accent()
                         .small()
                         .on_click({
@@ -504,7 +514,7 @@ impl DsMasterView {
                         }),
                 )
                 .child(
-                    SpButton::new("upd-banner-later", "Later")
+                    SpButton::new("upd-banner-later", t("action-later"))
                         .quiet()
                         .small()
                         .on_click({
@@ -520,11 +530,12 @@ impl DsMasterView {
         }
 
         let alert = SpInlineAlert::new(
-            format!("DSMaster v{ver} is available"),
+            t_args("banner-update-title", &[("version", ver.as_str().into())]),
             StatusTone::Informative,
         )
-        .body(format!(
-            "Installed: v{CURRENT_VERSION} · Verified via GitHub Releases SHA-256"
+        .body(t_args(
+            "banner-update-body",
+            &[("current", CURRENT_VERSION.into())],
         ))
         .action(actions);
         Some(enter_slide(
@@ -552,14 +563,14 @@ impl DsMasterView {
         let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
         if let Some(phase) = &installing {
             let label = match phase {
-                DriverInstallPhase::RunningInstaller => "Waiting for your password…",
-                _ => "Setting up…",
+                DriverInstallPhase::RunningInstaller => t("banner-setup-waiting-password"),
+                _ => t("banner-setup-setting-up"),
             };
             actions = actions.child(SpStatusLight::new(label, StatusTone::Informative));
         } else {
             actions = actions
                 .child(
-                    SpButton::new("setup-banner-run", "Set up (asks for your password)")
+                    SpButton::new("setup-banner-run", t("banner-setup-run"))
                         .accent()
                         .small()
                         .on_click({
@@ -573,7 +584,7 @@ impl DsMasterView {
                         }),
                 )
                 .child(
-                    SpButton::new("setup-banner-later", "Not now")
+                    SpButton::new("setup-banner-later", t("action-not-now"))
                         .quiet()
                         .small()
                         .on_click({
@@ -590,15 +601,10 @@ impl DsMasterView {
 
         let (tone, detail) = match &self.setup_banner_note {
             Some(note) if installing.is_none() => (StatusTone::Notice, note.clone()),
-            _ => (
-                StatusTone::Informative,
-                "Let DSMaster manage your controller: hide it from games while emulating, stop \
-                 the touchpad moving the mouse, and create virtual controllers."
-                    .to_owned(),
-            ),
+            _ => (StatusTone::Informative, t_str("banner-setup-body")),
         };
 
-        let alert = SpInlineAlert::new("Finish setting up controller access", tone)
+        let alert = SpInlineAlert::new(t("banner-setup-title"), tone)
             .body(detail)
             .action(actions);
         Some(enter_slide(
@@ -620,7 +626,7 @@ impl DsMasterView {
             .gap_2()
             .flex_shrink_0()
             .child(
-                SpButton::new("dsx-import-yes", "Import")
+                SpButton::new("dsx-import-yes", t("action-import"))
                     .accent()
                     .small()
                     .on_click({
@@ -634,7 +640,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpButton::new("dsx-import-no", "Not now")
+                SpButton::new("dsx-import-no", t("action-not-now"))
                     .quiet()
                     .small()
                     .on_click({
@@ -648,11 +654,8 @@ impl DsMasterView {
                     }),
             );
 
-        let alert = SpInlineAlert::new("Import your DSX profiles?", StatusTone::Informative)
-            .body(
-                "DSX is installed. Bring its profiles, lighting, triggers and game links into \
-                 DSMaster.",
-            )
+        let alert = SpInlineAlert::new(t("banner-dsx-title"), StatusTone::Informative)
+            .body(t("banner-dsx-body"))
             .action(actions);
         Some(enter_slide(
             div().w_full().flex_shrink_0().child(alert),
@@ -678,7 +681,10 @@ impl DsMasterView {
                     s.battery_status,
                 )
             {
-                Some((s.session_id, format!("Low battery: {}%", s.battery_percent)))
+                Some((
+                    s.session_id,
+                    t_args_str("toast-low-battery-inline", &[("percent", s.battery_percent.into())]),
+                ))
             } else {
                 None
             }
@@ -757,7 +763,7 @@ impl DsMasterView {
                     .icon(close_x_icon(12.0, theme.text_secondary))
                     .quiet(true)
                     .small()
-                    .tooltip(text_tooltip("Dismiss (Esc)"))
+                    .tooltip(text_tooltip(t("action-dismiss-esc")))
                     .on_click({
                         let view = view_weak;
                         move |_, cx| {

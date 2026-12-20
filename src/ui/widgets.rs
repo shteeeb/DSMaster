@@ -12,12 +12,17 @@ use crate::engine::profile::{DeadzoneShape, StickTuning};
 
 pub const SLIDER_SLOTS: usize = 28;
 
-pub fn meter_row(label: &'static str, value: u8, bar_color: u32, theme: &Theme) -> Div {
+pub fn meter_row(
+    label: impl Into<SharedString>,
+    value: u8,
+    bar_color: u32,
+    theme: &Theme,
+) -> Div {
     meter_row_with_width(label, 88.0, value, bar_color, theme)
 }
 
 pub fn meter_row_with_width(
-    label: &'static str,
+    label: impl Into<SharedString>,
     label_w: f32,
     value: u8,
     bar_color: u32,
@@ -36,7 +41,7 @@ pub fn meter_row_with_width(
                 .whitespace_nowrap()
                 .text_size(px(13.0))
                 .text_color(color(theme.text_secondary))
-                .child(label),
+                .child(label.into()),
         )
         .child(
             div()
@@ -453,11 +458,11 @@ pub fn response_curve_chart(raw: [u8; 2], tuning: StickTuning, theme: &Theme) ->
 
 /// Flat trigger travel gauge column
 pub fn trigger_travel_gauge(
-    label: &'static str,
+    label: impl Into<SharedString>,
     analog: u8,
     deadzone: u8,
     hair_trigger: u8,
-    preset_label: &'static str,
+    preset_label: impl Into<SharedString>,
     override_active: bool,
     theme: &Theme,
 ) -> Div {
@@ -487,7 +492,7 @@ pub fn trigger_travel_gauge(
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(theme.text_primary))
-                                .child(label),
+                                .child(label.into()),
                         )
                         .child(
                             div()
@@ -498,7 +503,7 @@ pub fn trigger_travel_gauge(
                                 } else {
                                     theme.text_muted
                                 }))
-                                .child(preset_label),
+                                .child(preset_label.into()),
                         ),
                 )
                 .child(
@@ -606,7 +611,11 @@ pub fn text_tooltip(
 }
 
 /// Compact key-value tile for the Device Info diagnostics grid
-pub fn info_kv_tile(label: &'static str, value: impl Into<SharedString>, theme: &Theme) -> Div {
+pub fn info_kv_tile(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
     let val_el = div()
         .text_size(px(13.0))
         .font_family(FONT_MONO)
@@ -630,7 +639,7 @@ pub fn info_kv_tile(label: &'static str, value: impl Into<SharedString>, theme: 
             div()
                 .text_xs()
                 .text_color(color(theme.text_muted))
-                .child(label),
+                .child(label.into()),
         )
         .child(val_el)
 }

@@ -21,7 +21,7 @@ use super::{ActiveSlider, DsMasterView};
 
 /// Standard Spectrum page title + quiet subtitle header block.
 pub(super) fn page_header(
-    title: &'static str,
+    title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
     theme: &Theme,
 ) -> Div {
@@ -34,7 +34,7 @@ pub(super) fn page_header(
                 .text_size(px(22.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(theme.gray_900))
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
@@ -87,7 +87,9 @@ impl DsMasterView {
                 }
             });
         if slider.default_ratio().is_some() {
-            s = s.tooltip(text_tooltip("Double-click to reset")).on_reset({
+            s = s
+                .tooltip(text_tooltip(crate::i18n::t("ctrl-slider-reset-tooltip")))
+                .on_reset({
                 let view = view_weak;
                 move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
@@ -139,7 +141,13 @@ impl DsMasterView {
     pub(crate) fn render_raw_output_toggle(&self, cx: &mut Context<Self>) -> Div {
         let view_weak = cx.entity().downgrade();
         div().child(
-            SpSegmentedControl::new("raw-output-seg", vec!["Processed", "Raw"])
+            SpSegmentedControl::new(
+                "raw-output-seg",
+                vec![
+                    crate::i18n::t("ctrl-output-processed"),
+                    crate::i18n::t("ctrl-output-raw"),
+                ],
+            )
                 .selected(usize::from(self.show_raw_sticks))
                 .on_select(move |idx, _, cx| {
                     let show_raw = idx == 1;

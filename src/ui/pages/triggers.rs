@@ -1,6 +1,7 @@
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::engine::profile::{CustomTriggerConfig, CustomTriggerMode, TriggerPreset};
+use crate::i18n::{t, t_args};
 use crate::ui::spectrum::motion::{BASE_MS, enter_slide};
 use crate::ui::spectrum::{
     MotionPrefs, SpActionButton, SpActionGroup, SpDivider, SpPicker, SpSection,
@@ -23,24 +24,24 @@ impl DsMasterView {
         let l2_preset_lbl = if profile.override_triggers {
             profile.left_trigger_preset.label()
         } else {
-            "Native"
+            t("triggers-native-label")
         };
         let r2_preset_lbl = if profile.override_triggers {
             profile.right_trigger_preset.label()
         } else {
-            "Native"
+            t("triggers-native-label")
         };
 
         let left_trig_tuning = profile.left_trigger_tuning();
         let right_trig_tuning = profile.right_trigger_tuning();
 
-        let travel_card = SpSection::new("Trigger travel & thresholds").child(
+        let travel_card = SpSection::new(t("triggers-travel-card")).child(
             div()
                 .flex()
                 .items_center()
                 .gap_6()
                 .child(trigger_travel_gauge(
-                    "L2 trigger",
+                    t("overview-l2-trigger"),
                     snap.l2_analog,
                     left_trig_tuning.deadzone,
                     left_trig_tuning.hair_trigger,
@@ -50,7 +51,7 @@ impl DsMasterView {
                 ))
                 .child(div().w(px(1.0)).h(px(56.0)).bg(color(theme.border_divider)))
                 .child(trigger_travel_gauge(
-                    "R2 trigger",
+                    t("overview-r2-trigger"),
                     snap.r2_analog,
                     right_trig_tuning.deadzone,
                     right_trig_tuning.hair_trigger,
@@ -72,12 +73,12 @@ impl DsMasterView {
         let l2_desc = if profile.override_triggers {
             trigger_preset_desc(profile.left_trigger_preset)
         } else {
-            "Using native L2 resistance (enable override to apply preset)"
+            t("triggers-native-l2-desc")
         };
         let r2_desc = if profile.override_triggers {
             trigger_preset_desc(profile.right_trigger_preset)
         } else {
-            "Using native R2 resistance (enable override to apply preset)"
+            t("triggers-native-r2-desc")
         };
 
         let l2_picker = SpPicker::new(
@@ -178,12 +179,12 @@ impl DsMasterView {
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(theme.gray_900))
-                        .child(format!("{side_tag} custom parameters")),
+                        .child(t_args("triggers-custom-params", &[("side", side_tag.into())])),
                 )
-                .child(SpSettingRow::new("Actuator mode", mode_seg))
+                .child(SpSettingRow::new(t("triggers-actuator-mode"), mode_seg))
                 .child(self.render_sp_slider(
                     format!("tp-cust-{side_tag}-start"),
-                    "Start zone",
+                    t("triggers-start-zone"),
                     format!("{}", cfg.start_position),
                     cfg.start_position as f32 / 8.0,
                     1.0 / 8.0,
@@ -194,7 +195,7 @@ impl DsMasterView {
                 ))
                 .child(self.render_sp_slider(
                     format!("tp-cust-{side_tag}-end"),
-                    "End zone",
+                    t("triggers-end-zone"),
                     format!("{}", cfg.end_position),
                     (cfg.end_position.saturating_sub(1)) as f32 / 8.0,
                     1.0 / 8.0,
@@ -205,7 +206,7 @@ impl DsMasterView {
                 ))
                 .child(self.render_sp_slider(
                     format!("tp-cust-{side_tag}-force"),
-                    "Strength",
+                    t("triggers-strength"),
                     format!("{}/8", cfg.strength),
                     (cfg.strength.saturating_sub(1)) as f32 / 7.0,
                     1.0 / 7.0,
@@ -216,7 +217,7 @@ impl DsMasterView {
                 ))
                 .child(self.render_sp_slider(
                     format!("tp-cust-{side_tag}-freq"),
-                    "Frequency",
+                    t("triggers-frequency"),
                     format!("{} Hz", cfg.frequency),
                     (cfg.frequency.saturating_sub(1)) as f32 / 99.0,
                     1.0 / 99.0,
@@ -236,7 +237,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(theme.text_muted))
-                        .child("Passthrough"),
+                        .child(t("emu-passthrough")),
                 )
             })
             .child(
@@ -254,11 +255,11 @@ impl DsMasterView {
                     }),
             );
 
-        let mut adaptive_card = SpSection::new("Adaptive trigger actuators")
+        let mut adaptive_card = SpSection::new(t("triggers-adaptive-card"))
             .action(override_action)
-            .child(SpSettingRow::new("Left trigger (L2)", l2_picker).description(l2_desc))
+            .child(SpSettingRow::new(t("triggers-left-l2"), l2_picker).description(l2_desc))
             .child(SpDivider::horizontal())
-            .child(SpSettingRow::new("Right trigger (R2)", r2_picker).description(r2_desc));
+            .child(SpSettingRow::new(t("triggers-right-r2"), r2_picker).description(r2_desc));
 
         let reduced = MotionPrefs::reduced(cx);
         if profile.override_triggers && profile.left_trigger_preset == TriggerPreset::Custom {
@@ -284,9 +285,9 @@ impl DsMasterView {
         let trig_dz_row = self.render_sp_slider(
             "tp-l2-dz-slider",
             if profile.link_triggers {
-                "Trigger deadzone"
+                t("overview-trigger-deadzone")
             } else {
-                "L2 deadzone"
+                t("triggers-l2-dz")
             },
             format!("{trig_dz_pct}%"),
             trig_dz_pct as f32 / MAX_TRIGGER_DZ_PCT,
@@ -321,10 +322,10 @@ impl DsMasterView {
             }
         });
 
-        let mut tuning_card = SpSection::new("Hair trigger & rumble motors")
+        let mut tuning_card = SpSection::new(t("triggers-tuning-card"))
             .action(
                 SpSwitch::new("tp-link-trig", !profile.link_triggers)
-                    .label("Separate L2 & R2")
+                    .label(t("triggers-separate-l2-r2"))
                     .on_change({
                         let view = view_weak.clone();
                         move |separate, _, cx| {
@@ -339,9 +340,9 @@ impl DsMasterView {
             .child(trig_dz_row)
             .child(SpSettingRow::new(
                 if profile.link_triggers {
-                    "Hair trigger cap"
+                    t("triggers-hair-cap")
                 } else {
-                    "L2 hair cap"
+                    t("triggers-l2-hair-cap")
                 },
                 hair_seg,
             ));
@@ -351,7 +352,7 @@ impl DsMasterView {
                 (profile.right_trigger_tuning.deadzone as f32 * 100.0 / 255.0).round() as u32;
             let r2_dz_row = self.render_sp_slider(
                 "tp-r2-dz-slider",
-                "R2 deadzone",
+                t("triggers-r2-dz"),
                 format!("{r2_dz_pct}%"),
                 r2_dz_pct as f32 / MAX_TRIGGER_DZ_PCT,
                 1.0 / MAX_TRIGGER_DZ_PCT,
@@ -386,12 +387,12 @@ impl DsMasterView {
             tuning_card = tuning_card
                 .child(SpDivider::horizontal())
                 .child(r2_dz_row)
-                .child(SpSettingRow::new("R2 hair cap", r2_hair_seg));
+                .child(SpSettingRow::new(t("triggers-r2-hair-cap"), r2_hair_seg));
         }
 
         let rumble_slider_row = self.render_sp_slider(
             "tp-rumble-slider",
-            "Rumble intensity",
+            t("triggers-rumble-intensity"),
             format!("{}%", (profile.rumble_strength * 100.0).round() as u32),
             profile.rumble_strength,
             0.05,
@@ -404,7 +405,7 @@ impl DsMasterView {
         let test_motors = SpActionGroup::new()
             .child(
                 SpActionButton::new("tp-test-left")
-                    .label("Left")
+                    .label(t("triggers-motor-left"))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -419,7 +420,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("tp-test-right")
-                    .label("Right")
+                    .label(t("triggers-motor-right"))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -434,7 +435,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new("tp-test-both")
-                    .label("Both")
+                    .label(t("triggers-motor-both"))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -452,7 +453,7 @@ impl DsMasterView {
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    "Rumble feedback",
+                    t("triggers-rumble-feedback"),
                     SpSwitch::new("tp-rumble-sw", profile.enable_rumble)
                         .emphasized(true)
                         .on_change({
@@ -466,12 +467,22 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description("Enable standard in-game controller vibration"),
+                .description(t("triggers-rumble-feedback-desc")),
             )
             .child(rumble_slider_row)
-            .child(SpSettingRow::new("Test motors", test_motors))
-            .child(meter_row("Large motor", snap.rumble_large, theme.notice, &theme))
-            .child(meter_row("Small motor", snap.rumble_small, theme.notice, &theme));
+            .child(SpSettingRow::new(t("triggers-test-motors"), test_motors))
+            .child(meter_row(
+                t("triggers-large-motor"),
+                snap.rumble_large,
+                theme.notice,
+                &theme,
+            ))
+            .child(meter_row(
+                t("triggers-small-motor"),
+                snap.rumble_small,
+                theme.notice,
+                &theme,
+            ));
 
         div()
             .flex()
@@ -487,7 +498,7 @@ impl DsMasterView {
                             .text_size(px(20.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme.gray_900))
-                            .child("Triggers & haptics"),
+                            .child(t("triggers-title")),
                     )
                     .child(self.render_raw_output_toggle(cx)),
             )

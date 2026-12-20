@@ -20,11 +20,11 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::System => "System",
+            Self::Dark => crate::i18n::t("enum-theme-dark"),
+            Self::Light => crate::i18n::t("enum-theme-light"),
+            Self::System => crate::i18n::t("enum-theme-system"),
         }
     }
 }
@@ -158,14 +158,14 @@ impl ControllerAppearance {
         Self::DualSenseEdgeBlack,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::AutoWhite => "Auto (White)",
-            Self::AutoBlack => "Auto (Black)",
-            Self::DualSenseWhite => "DS White",
-            Self::DualSenseBlack => "DS Black",
-            Self::DualSenseEdgeWhite => "Edge White",
-            Self::DualSenseEdgeBlack => "Edge Black",
+            Self::AutoWhite => crate::i18n::t("enum-appear-auto-white"),
+            Self::AutoBlack => crate::i18n::t("enum-appear-auto-black"),
+            Self::DualSenseWhite => crate::i18n::t("enum-appear-ds-white"),
+            Self::DualSenseBlack => crate::i18n::t("enum-appear-ds-black"),
+            Self::DualSenseEdgeWhite => crate::i18n::t("enum-appear-edge-white"),
+            Self::DualSenseEdgeBlack => crate::i18n::t("enum-appear-edge-black"),
         }
     }
 
@@ -268,6 +268,9 @@ pub struct AppConfig {
     pub theme_accent: ThemeAccent,
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Optional BCP-47 language override (`None` follows the OS display language).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     #[serde(default)]
     pub bt_idle_disconnect_mins: u16,
     #[serde(default)]
@@ -316,6 +319,7 @@ impl Default for AppConfig {
             theme_palette: ThemePalette::Graphite,
             theme_accent: ThemeAccent::PaletteDefault,
             reduce_motion: false,
+            language: None,
             bt_idle_disconnect_mins: 0,
             dsu_enabled: false,
             dsu_port: default_dsu_port(),

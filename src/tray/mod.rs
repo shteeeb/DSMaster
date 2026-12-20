@@ -44,34 +44,48 @@ pub struct TrayState {
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
     pub separate_battery_icon: bool,
+    pub locale: crate::i18n::Locale,
 }
 
 impl TrayState {
     pub fn tooltip(&self) -> String {
         let mode = match self.emulation {
-            EmulationMode::None => "Passthrough",
-            EmulationMode::Xbox360 => "Xbox 360",
-            EmulationMode::DualShock4 => "DualShock 4",
-            EmulationMode::DualSense => "DualSense",
+            EmulationMode::None => crate::i18n::t_str("emu-passthrough"),
+            EmulationMode::Xbox360 => crate::i18n::t_str("emu-xbox360"),
+            EmulationMode::DualShock4 => crate::i18n::t_str("emu-ds4"),
+            EmulationMode::DualSense => crate::i18n::t_str("emu-dualsense"),
         };
         let batt_seg = self
             .battery_percent
             .map(|pct| {
                 if self.battery_charging {
-                    format!(" · {pct}% Charging")
+                    crate::i18n::t_args_str(
+                        "tray-tooltip-battery-charging",
+                        &[("percent", pct.into())],
+                    )
                 } else {
-                    format!(" · {pct}%")
+                    crate::i18n::t_args_str("tray-tooltip-battery", &[("percent", pct.into())])
                 }
             })
             .unwrap_or_default();
         let raw = if self.connected_count == 0 {
-            format!("DSMaster - {mode} (Idle)")
+            crate::i18n::t_args_str("tray-tooltip-idle", &[("mode", mode.as_str().into())])
         } else if self.connected_count == 1 {
-            format!("DSMaster - {mode}{batt_seg}")
+            crate::i18n::t_args_str(
+                "tray-tooltip-single",
+                &[
+                    ("mode", mode.as_str().into()),
+                    ("battery", batt_seg.as_str().into()),
+                ],
+            )
         } else {
-            format!(
-                "DSMaster - {mode}{batt_seg} ({} connected)",
-                self.connected_count
+            crate::i18n::t_args_str(
+                "tray-tooltip-multi",
+                &[
+                    ("mode", mode.as_str().into()),
+                    ("battery", batt_seg.as_str().into()),
+                    ("count", self.connected_count.into()),
+                ],
             )
         };
         let mut out = String::new();

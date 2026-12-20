@@ -36,14 +36,14 @@ impl LightbarMode {
         Self::RumbleReactive,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Static => "Static",
-            Self::Breathing => "Breathing",
-            Self::Rainbow => "Rainbow",
-            Self::BatteryIndicator => "Battery",
-            Self::TriggerReactive => "Trigger",
-            Self::RumbleReactive => "Rumble",
+            Self::Static => crate::i18n::t("enum-lb-static"),
+            Self::Breathing => crate::i18n::t("enum-lb-breathing"),
+            Self::Rainbow => crate::i18n::t("enum-lb-rainbow"),
+            Self::BatteryIndicator => crate::i18n::t("enum-lb-battery"),
+            Self::TriggerReactive => crate::i18n::t("enum-lb-trigger"),
+            Self::RumbleReactive => crate::i18n::t("enum-lb-rumble"),
         }
     }
 
@@ -68,12 +68,12 @@ pub enum MicMuteLedOverride {
 impl MicMuteLedOverride {
     pub const ALL: [Self; 4] = [Self::Native, Self::Off, Self::Solid, Self::Pulse];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Native => "Native",
-            Self::Off => "Off",
-            Self::Solid => "Solid",
-            Self::Pulse => "Pulse",
+            Self::Native => crate::i18n::t("enum-mic-led-native"),
+            Self::Off => crate::i18n::t("enum-mic-led-off"),
+            Self::Solid => crate::i18n::t("enum-mic-led-solid"),
+            Self::Pulse => crate::i18n::t("enum-mic-led-pulse"),
         }
     }
 
@@ -110,15 +110,15 @@ impl CustomTriggerMode {
         Self::Galloping,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Feedback => "Feedback",
-            Self::Weapon => "Weapon",
-            Self::Bow => "Bow",
-            Self::Slope => "Slope",
-            Self::Vibration => "Vibration",
-            Self::Machine => "Machine",
-            Self::Galloping => "Galloping",
+            Self::Feedback => crate::i18n::t("enum-custom-trig-feedback"),
+            Self::Weapon => crate::i18n::t("enum-custom-trig-weapon"),
+            Self::Bow => crate::i18n::t("enum-custom-trig-bow"),
+            Self::Slope => crate::i18n::t("enum-custom-trig-slope"),
+            Self::Vibration => crate::i18n::t("enum-custom-trig-vibration"),
+            Self::Machine => crate::i18n::t("enum-custom-trig-machine"),
+            Self::Galloping => crate::i18n::t("enum-custom-trig-galloping"),
         }
     }
 }
@@ -225,18 +225,18 @@ impl TriggerPreset {
         Self::Custom,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Off => "Off",
-            Self::Soft => "Soft",
-            Self::Rigid => "Rigid",
-            Self::Weapon => "Weapon",
-            Self::Bow => "Bow",
-            Self::Slope => "Slope",
-            Self::Pulse => "Pulse",
-            Self::Machine => "Machine",
-            Self::Galloping => "Galloping",
-            Self::Custom => "Custom",
+            Self::Off => crate::i18n::t("enum-trigger-off"),
+            Self::Soft => crate::i18n::t("enum-trigger-soft"),
+            Self::Rigid => crate::i18n::t("enum-trigger-rigid"),
+            Self::Weapon => crate::i18n::t("enum-trigger-weapon"),
+            Self::Bow => crate::i18n::t("enum-trigger-bow"),
+            Self::Slope => crate::i18n::t("enum-trigger-slope"),
+            Self::Pulse => crate::i18n::t("enum-trigger-pulse"),
+            Self::Machine => crate::i18n::t("enum-trigger-machine"),
+            Self::Galloping => crate::i18n::t("enum-trigger-galloping"),
+            Self::Custom => crate::i18n::t("enum-trigger-custom"),
         }
     }
 
@@ -310,12 +310,12 @@ pub enum ResponseCurve {
 impl ResponseCurve {
     pub const ALL: [Self; 4] = [Self::Linear, Self::Quadratic, Self::Cubic, Self::Aggressive];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Linear => "Linear",
-            Self::Quadratic => "Quadratic",
-            Self::Cubic => "Cubic",
-            Self::Aggressive => "Aggressive",
+            Self::Linear => crate::i18n::t("enum-curve-linear"),
+            Self::Quadratic => crate::i18n::t("enum-curve-quadratic"),
+            Self::Cubic => crate::i18n::t("enum-curve-cubic"),
+            Self::Aggressive => crate::i18n::t("enum-curve-aggressive"),
         }
     }
 
@@ -342,11 +342,11 @@ pub enum DeadzoneShape {
 impl DeadzoneShape {
     pub const ALL: [Self; 3] = [Self::Radial, Self::Axial, Self::Passthrough];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Radial => "Radial",
-            Self::Axial => "Axial",
-            Self::Passthrough => "Passthrough",
+            Self::Radial => crate::i18n::t("enum-dz-radial"),
+            Self::Axial => crate::i18n::t("enum-dz-axial"),
+            Self::Passthrough => crate::i18n::t("enum-dz-passthrough"),
         }
     }
 }
@@ -1043,15 +1043,15 @@ impl GyroAimMode {
         Self::AlwaysOn,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Off => "Off",
-            Self::HoldL2 => "Hold L2",
-            Self::HoldL1 => "Hold L1",
-            Self::HoldR2 => "Hold R2",
-            Self::HoldR1 => "Hold R1",
-            Self::TouchpadTouch => "Touchpad",
-            Self::AlwaysOn => "Always On",
+            Self::Off => crate::i18n::t("enum-gyro-off"),
+            Self::HoldL2 => crate::i18n::t("enum-gyro-hold-l2"),
+            Self::HoldL1 => crate::i18n::t("enum-gyro-hold-l1"),
+            Self::HoldR2 => crate::i18n::t("enum-gyro-hold-r2"),
+            Self::HoldR1 => crate::i18n::t("enum-gyro-hold-r1"),
+            Self::TouchpadTouch => crate::i18n::t("enum-gyro-touchpad"),
+            Self::AlwaysOn => crate::i18n::t("enum-gyro-always"),
         }
     }
 }
@@ -1066,10 +1066,10 @@ pub enum GyroOutputMode {
 impl GyroOutputMode {
     pub const ALL: [Self; 2] = [Self::Mouse, Self::RightStick];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Mouse => "Mouse",
-            Self::RightStick => "Right Stick",
+            Self::Mouse => crate::i18n::t("enum-gyro-out-mouse"),
+            Self::RightStick => crate::i18n::t("enum-gyro-out-right-stick"),
         }
     }
 }

@@ -484,19 +484,21 @@ unsafe fn build_menu(state: &TrayState) -> *mut c_void {
     };
 
     let show_label = if state.window_visible {
-        "Hide DSMaster"
+        crate::i18n::t_str("tray-hide-app")
     } else {
-        "Show DSMaster"
+        crate::i18n::t_str("tray-show-app")
     };
-    add_entry(show_label, TAG_TOGGLE_VISIBILITY, false);
+    let mode_label = crate::i18n::t_str("tray-mode-passthrough");
+    let quit_label = crate::i18n::t_str("tray-quit-app");
+    add_entry(&show_label, TAG_TOGGLE_VISIBILITY, false);
     add_sep();
     add_entry(
-        "Mode: Passthrough",
+        &mode_label,
         TAG_EMU_NONE,
         state.emulation == EmulationMode::None,
     );
     add_sep();
-    add_entry("Quit DSMaster", TAG_QUIT, false);
+    add_entry(&quit_label, TAG_QUIT, false);
     menu
 }
 

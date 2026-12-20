@@ -1218,19 +1218,21 @@ fn build_menu(state: &TrayState) -> Vec<MenuItem<DsTray>> {
         .into()
     }
     let show_label = if state.window_visible {
-        "Hide to Tray"
+        crate::i18n::t_str("tray-hide-to-tray")
     } else {
-        "Open DSMaster"
+        crate::i18n::t_str("tray-open-app")
     };
+    let quick_controls = crate::i18n::t_str("tray-quick-controls");
+    let quit_label = crate::i18n::t_str("tray-quit-app");
     vec![
         action_item(
-            "Quick Controls…",
+            &quick_controls,
             TrayAction::OpenFlyout { x: 0, y: 0 },
             true,
         ),
         MenuItem::Separator,
-        action_item(show_label, TrayAction::ToggleVisibility, true),
-        action_item("Quit DSMaster", TrayAction::Quit, false),
+        action_item(&show_label, TrayAction::ToggleVisibility, true),
+        action_item(&quit_label, TrayAction::Quit, false),
     ]
 }
 
@@ -1544,6 +1546,7 @@ mod tests {
             battery_percent: Some(40),
             battery_charging: false,
             separate_battery_icon: false,
+            locale: crate::i18n::Locale::EnUs,
         }
     }
 

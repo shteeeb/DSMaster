@@ -13,6 +13,7 @@ use crate::engine::profiles_store::{
     AppConfig, ControllerAppearance, ThemeAccent, ThemeMode, ThemePalette, config_path,
     load_config, open_config_dir, save_config,
 };
+use crate::i18n::{t, t_args, t_args_str, t_os, t_str};
 use crate::protocol::Transport;
 use crate::startup::set_run_at_startup;
 use crate::ui::platform_text;
@@ -318,12 +319,19 @@ impl DsMasterView {
                 Transport::Bluetooth => "BT",
             };
             if self.handles.len() > 1 {
-                format!("{} connected · {model} ({tr})", self.handles.len())
+                t_args_str(
+                    "settings-active-hw-multi",
+                    &[
+                        ("count", self.handles.len().into()),
+                        ("model", model.into()),
+                        ("transport", tr.into()),
+                    ],
+                )
             } else {
                 format!("{model} ({tr})")
             }
         } else {
-            "None detected".to_owned()
+            t_str("settings-active-hw-none")
         };
 
         let no_tray_host = cfg!(target_os = "linux") && !native_window::tray_host_available();
@@ -341,10 +349,12 @@ impl DsMasterView {
             .position(|&a| a == cur_appearance)
             .unwrap_or(0);
         let active_accent_tag = match cur_accent {
-            ThemeAccent::PaletteDefault => cur_palette.default_accent().label(),
-            ThemeAccent::MatchLightbar if theme.accent_from_lightbar => "Lightbar",
-            ThemeAccent::MatchLightbar => cur_palette.default_accent().label(),
-            other => other.label(),
+            ThemeAccent::PaletteDefault => cur_palette.default_accent().label().to_owned(),
+            ThemeAccent::MatchLightbar if theme.accent_from_lightbar => {
+                t_str("settings-accent-lightbar")
+            }
+            ThemeAccent::MatchLightbar => cur_palette.default_accent().label().to_owned(),
+            other => other.label().to_owned(),
         };
         let active_palette_label = format!(
             "{} · {active_accent_tag}",
@@ -385,13 +395,13 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_primary))
-                            .child("Color palette"),
+                            .child(t("settings-palette-title")),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(color(theme.text_muted))
-                            .child("Each card previews DSMaster in that palette."),
+                            .child(t("settings-palette-desc")),
                     ),
             )
             .child(palette_cards_row);
@@ -418,14 +428,16 @@ impl DsMasterView {
             .flex_shrink_0()
             .child(
                 SpActionButton::new("set-accent-default")
-                    .label("Default")
+                    .label(t("state-default"))
                     .icon(dot_chip(default_accent_dot_hex))
                     .small()
                     .selected(cur_accent == ThemeAccent::PaletteDefault)
-                    .tooltip(text_tooltip(format!(
-                        "Use {}'s signature accent ({})",
-                        cur_palette.label(),
-                        cur_palette.default_accent().label()
+                    .tooltip(text_tooltip(t_args(
+                        "settings-accent-default-tip",
+                        &[
+                            ("palette", cur_palette.label().into()),
+                            ("accent", cur_palette.default_accent().label().into()),
+                        ],
                     )))
                     .on_click({
                         let view = view_weak.clone();
@@ -461,13 +473,11 @@ impl DsMasterView {
 
         accent_controls = accent_controls.child(
             SpActionButton::new("set-accent-lightbar")
-                .label("Lightbar")
+                .label(t("settings-accent-lightbar"))
                 .icon(dot_chip(lightbar_dot_hex))
                 .small()
                 .selected(cur_accent == ThemeAccent::MatchLightbar)
-                .tooltip(text_tooltip(
-                    "Derive a contrast-safe accent from your active profile's lightbar color",
-                ))
+                .tooltip(text_tooltip(t("settings-accent-lightbar-tip")))
                 .on_click({
                     let view = view_weak.clone();
                     move |window, cx| {
@@ -480,24 +490,68 @@ impl DsMasterView {
 
         let accent_desc = match cur_accent {
             ThemeAccent::MatchLightbar if theme.accent_from_lightbar => {
-                "Matching your active profile's lightbar color (contrast-adjusted)"
+                t("settings-accent-desc-lightbar-active")
             }
-            ThemeAccent::MatchLightbar => {
-                "Using palette default — enable a static or reactive lightbar color in Lighting"
-            }
-            ThemeAccent::PaletteDefault => "Using the active palette's signature accent color",
-            _ => "Applied across switches, sliders, active tabs, and focus rings",
+            ThemeAccent::MatchLightbar => t("settings-accent-desc-lightbar-fallback"),
+            ThemeAccent::PaletteDefault => t("settings-accent-desc-default"),
+            _ => t("settings-accent-desc-custom"),
         };
 
-        let appearance_card = SpSection::new("Appearance")
-            .subtitle("Color palette, accent, OS theme following, and popup controller artwork")
+        let lang_options: Vec<SharedString> = std::iter::once(crate::i18n::t("settings-language-system"))
+            .chain(
+                crate::i18n::Locale::ALL
+                    .iter()
+                    .map(|loc| SharedString::from(loc.native_name())),
+            )
+            .collect();
+        let cur_lang_idx = match self
+            .config
+            .language
+            .as_deref()
+            .and_then(crate::i18n::Locale::from_code)
+        {
+            None => 0,
+            Some(loc) => crate::i18n::Locale::ALL
+                .iter()
+                .position(|&l| l == loc)
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
+
+        let appearance_card = SpSection::new(t("settings-appearance-title"))
+            .subtitle(t("settings-appearance-subtitle"))
             .action(SpStatusLight::new(
                 active_palette_label,
                 StatusTone::Informative,
             ))
             .child(
                 SpSettingRow::new(
-                    "Appearance mode",
+                    crate::i18n::t("settings-language-title"),
+                    SpPicker::new("set-language", lang_options)
+                        .selected(cur_lang_idx)
+                        .min_w(px(176.0))
+                        .on_select({
+                            let view = view_weak.clone();
+                            move |idx, _, cx| {
+                                let lang = if idx == 0 {
+                                    None
+                                } else {
+                                    crate::i18n::Locale::ALL
+                                        .get(idx - 1)
+                                        .map(|l| l.code().to_owned())
+                                };
+                                let _ = view.update(cx, |this, cx| {
+                                    this.set_language(lang, cx);
+                                });
+                            }
+                        }),
+                )
+                .description(crate::i18n::t("settings-language-desc")),
+            )
+            .child(SpDivider::horizontal())
+            .child(
+                SpSettingRow::new(
+                    t("settings-appearance-mode"),
                     SpSegmentedControl::new(
                         "set-theme-mode",
                         ThemeMode::ALL.iter().map(|m| m.label()).collect(),
@@ -514,16 +568,16 @@ impl DsMasterView {
                         }
                     }),
                 )
-                .description("Switch between Dark, Light, or automatically follow your OS"),
+                .description(t("settings-appearance-mode-desc")),
             )
             .child(SpDivider::horizontal())
             .child(palette_picker_block)
             .child(SpDivider::horizontal())
-            .child(SpSettingRow::new("Accent color", accent_controls).description(accent_desc))
+            .child(SpSettingRow::new(t("settings-accent-title"), accent_controls).description(accent_desc))
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    "Popup controller artwork",
+                    t("settings-popup-art-title"),
                     SpPicker::new(
                         "set-ctrl-appearance",
                         ControllerAppearance::ALL
@@ -547,14 +601,12 @@ impl DsMasterView {
                         }
                     }),
                 )
-                .description(
-                    "Auto detects DualSense vs Edge; pick White/Black or override manually",
-                ),
+                .description(t("settings-popup-art-desc")),
             )
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    "Reduce motion",
+                    t("settings-reduce-motion-title"),
                     SpSwitch::new("set-reduce-motion-sw", self.config.reduce_motion)
                         .emphasized(true)
                         .on_change({
@@ -568,15 +620,14 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description("Disable control slides, card staggers, and subtle UI transitions"),
+                .description(t("settings-reduce-motion-desc")),
             );
 
-        let startup_card = SpSection::new("Startup & tray")
+        let startup_card = SpSection::new(t("settings-startup-title"))
             .when_some(no_tray_host.then_some(()), |sec, ()| {
                 sec.child(
-                    SpInlineAlert::new("No system tray detected", StatusTone::Notice).body(
-                        "Closing the window will quit DSMaster instead of hiding to the tray.",
-                    ),
+                    SpInlineAlert::new(t("settings-no-tray-title"), StatusTone::Notice)
+                        .body(t("settings-no-tray-body")),
                 )
             })
             .child(
@@ -586,7 +637,7 @@ impl DsMasterView {
                     .gap_2()
                     .child(
                         SpSettingRow::new(
-                            "Work in background",
+                            t("settings-work-bg-title"),
                             SpSwitch::new("set-bg-sw", bg_on)
                                 .emphasized(true)
                                 .on_change({
@@ -602,11 +653,11 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description("Keep running in the system tray when closing the window"),
+                        .description(t("settings-work-bg-desc")),
                     )
                     .child(
                         SpSettingRow::new(
-                            "Start minimized",
+                            t("settings-start-min-title"),
                             SpSwitch::new("set-min-sw", start_min_on).on_change({
                                 let view = view_weak.clone();
                                 move |checked, _, cx| {
@@ -620,11 +671,11 @@ impl DsMasterView {
                                 }
                             }),
                         )
-                        .description("Launch silently into the system tray at startup"),
+                        .description(t("settings-start-min-desc")),
                     )
                     .child(
                         SpSettingRow::new(
-                            "Separate battery tray icon",
+                            t("settings-sep-batt-title"),
                             SpSwitch::new("set-sep-batt-tray-sw", sep_batt_tray_on).on_change({
                                 let view = view_weak.clone();
                                 move |checked, _, cx| {
@@ -635,11 +686,11 @@ impl DsMasterView {
                                 }
                             }),
                         )
-                        .description(platform_text::SEPARATE_BATTERY_TRAY_DESC),
+                        .description(platform_text::separate_battery_tray_desc()),
                     )
                     .child(
                         SpSettingRow::new(
-                            platform_text::RUN_AT_STARTUP_TITLE,
+                            platform_text::run_at_startup_title(),
                             SpSwitch::new("set-startup-sw", startup_on).on_change({
                                 let view = view_weak.clone();
                                 move |next, _, cx| {
@@ -653,7 +704,7 @@ impl DsMasterView {
                                                 this.set_status_notice(
                                                     format!(
                                                         "{}: {e}",
-                                                        platform_text::RUN_AT_STARTUP_ERROR_PREFIX
+                                                        platform_text::run_at_startup_error_prefix()
                                                     ),
                                                     Some(NOTICE_ERROR_TTL),
                                                 );
@@ -664,7 +715,7 @@ impl DsMasterView {
                                 }
                             }),
                         )
-                        .description(platform_text::RUN_AT_STARTUP_DESC),
+                        .description(platform_text::run_at_startup_desc()),
                     ),
             )
             .child(SpDivider::horizontal())
@@ -675,7 +726,7 @@ impl DsMasterView {
                     .items_center()
                     .gap_2()
                     .child(
-                        SpButton::new("set-hide-tray", "Hide to tray")
+                        SpButton::new("set-hide-tray", t("settings-hide-to-tray"))
                             .secondary()
                             .small()
                             .on_click({
@@ -688,7 +739,7 @@ impl DsMasterView {
                             }),
                     )
                     .child(
-                        SpButton::new("set-quit", "Quit DSMaster")
+                        SpButton::new("set-quit", t("tray-quit-app"))
                             .negative()
                             .small()
                             .on_click({
@@ -713,7 +764,7 @@ impl DsMasterView {
             |kind: DriverKind, installed: bool, btn_id: &'static str| -> Div {
                 if installed {
                     return div().child(SpStatusLight::new(
-                        platform_text::DRIVER_STATUS_OK,
+                        platform_text::driver_status_ok(),
                         StatusTone::Positive,
                     ));
                 }
@@ -721,9 +772,9 @@ impl DsMasterView {
                     && *active_kind == kind
                 {
                     let label = match phase {
-                        DriverInstallPhase::Downloading => platform_text::DRIVER_PHASE_DOWNLOADING,
-                        DriverInstallPhase::RunningInstaller => platform_text::DRIVER_PHASE_RUNNING,
-                        DriverInstallPhase::Finished(_) => "Finishing…",
+                        DriverInstallPhase::Downloading => platform_text::driver_phase_downloading(),
+                        DriverInstallPhase::RunningInstaller => platform_text::driver_phase_running(),
+                        DriverInstallPhase::Finished(_) => t("settings-drivers-finishing"),
                     };
                     return div().child(SpStatusLight::new(label, StatusTone::Informative));
                 }
@@ -734,11 +785,11 @@ impl DsMasterView {
                     .gap_3()
                     .flex_shrink_0()
                     .child(SpStatusLight::new(
-                        platform_text::DRIVER_STATUS_MISSING,
+                        platform_text::driver_status_missing(),
                         StatusTone::Negative,
                     ))
                     .child(
-                        SpButton::new(btn_id, platform_text::DRIVER_INSTALL_BUTTON)
+                        SpButton::new(btn_id, platform_text::driver_install_button())
                             .accent()
                             .small()
                             .disabled(any_installing)
@@ -762,21 +813,20 @@ impl DsMasterView {
                     platform_text::driver_footer_running(kind.display_name())
                 }
                 DriverInstallPhase::Finished(_) => {
-                    format!("Refreshing {} status…", kind.display_name())
+                    t_args_str(
+                        "settings-drivers-refreshing",
+                        &[("name", kind.display_name().into())],
+                    )
                 }
             };
-            let alert_title = if cfg!(windows) {
-                "Installing driver"
-            } else {
-                "Setting up permissions"
-            };
+            let alert_title = t_os("settings-drivers-installing-title");
             Some(SpInlineAlert::new(alert_title, StatusTone::Informative).body(msg))
         } else if all_drivers_ok {
             None
         } else {
             Some(
-                SpInlineAlert::new("Action recommended", StatusTone::Notice)
-                    .body(platform_text::DRIVERS_MISSING_HINT),
+                SpInlineAlert::new(t("settings-drivers-action-rec"), StatusTone::Notice)
+                    .body(platform_text::drivers_missing_hint()),
             )
         };
 
@@ -787,24 +837,24 @@ impl DsMasterView {
             .gap_2()
             .child(
                 SpSettingRow::new(
-                    platform_text::HIDHIDE_ROW_TITLE,
+                    platform_text::hidhide_row_title(),
                     driver_row_control(DriverKind::HidHide, macos_input_ok, "drv-inst-hidhide"),
                 )
-                .description(platform_text::HIDHIDE_ROW_DESC),
+                .description(platform_text::hidhide_row_desc()),
             )
             .child(
                 SpSettingRow::new(
-                    platform_text::VIGEM_ROW_TITLE,
+                    platform_text::vigem_row_title(),
                     driver_row_control(DriverKind::VigemBus, macos_ax_ok, "drv-inst-vigem"),
                 )
-                .description(platform_text::VIGEM_ROW_DESC),
+                .description(platform_text::vigem_row_desc()),
             )
             .child(
                 SpSettingRow::new(
-                    platform_text::VDS_ROW_TITLE,
-                    SpStatusLight::new("Not supported", StatusTone::Neutral),
+                    platform_text::vds_row_title(),
+                    SpStatusLight::new(t("settings-drivers-not-supported"), StatusTone::Neutral),
                 )
-                .description(platform_text::VDS_ROW_DESC),
+                .description(platform_text::vds_row_desc()),
             );
         #[cfg(not(target_os = "macos"))]
         let driver_rows = div()
@@ -813,41 +863,41 @@ impl DsMasterView {
             .gap_2()
             .child(
                 SpSettingRow::new(
-                    platform_text::VIGEM_ROW_TITLE,
+                    platform_text::vigem_row_title(),
                     driver_row_control(
                         DriverKind::VigemBus,
                         self.vigem_available,
                         "drv-inst-vigem",
                     ),
                 )
-                .description(platform_text::VIGEM_ROW_DESC),
+                .description(platform_text::vigem_row_desc()),
             )
             .child(
                 SpSettingRow::new(
-                    platform_text::HIDHIDE_ROW_TITLE,
+                    platform_text::hidhide_row_title(),
                     driver_row_control(
                         DriverKind::HidHide,
                         self.hidhide_available,
                         "drv-inst-hidhide",
                     ),
                 )
-                .description(platform_text::HIDHIDE_ROW_DESC),
+                .description(platform_text::hidhide_row_desc()),
             )
             .child(
                 SpSettingRow::new(
-                    platform_text::VDS_ROW_TITLE,
+                    platform_text::vds_row_title(),
                     driver_row_control(
                         DriverKind::UsbipWin2,
                         self.vds_available,
                         "drv-inst-usbip",
                     ),
                 )
-                .description(platform_text::VDS_ROW_DESC),
+                .description(platform_text::vds_row_desc()),
             );
 
-        let drivers_card = SpSection::new(platform_text::DRIVERS_CARD_TITLE)
+        let drivers_card = SpSection::new(platform_text::drivers_card_title())
             .action(
-                SpButton::new("set-recheck-drv", "Recheck")
+                SpButton::new("set-recheck-drv", t("settings-drivers-recheck"))
                     .secondary()
                     .small()
                     .on_click({
@@ -857,7 +907,7 @@ impl DsMasterView {
                                 this.recheck_drivers();
                                 this.sync_tray_state();
                                 this.set_status_notice(
-                                    platform_text::DRIVERS_REFRESHED_NOTICE,
+                                    platform_text::drivers_refreshed_notice(),
                                     Some(NOTICE_TTL),
                                 );
                                 cx.notify();
@@ -870,7 +920,7 @@ impl DsMasterView {
                     .child(SpDivider::horizontal())
                     .child(
                         SpSettingRow::new(
-                            "Active hardware",
+                            t("settings-active-hw-title"),
                             SpStatusLight::new(
                                 hardware_summary,
                                 if self.handles.is_empty() {
@@ -880,7 +930,7 @@ impl DsMasterView {
                                 },
                             ),
                         )
-                        .description("Controllers currently detected over USB or Bluetooth"),
+                        .description(t("settings-active-hw-desc")),
                     ),
             )
             .when_some(drivers_alert, |sec, alert| sec.child(alert));
@@ -890,8 +940,8 @@ impl DsMasterView {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| platform_text::CONFIG_PATH_FALLBACK.to_owned());
 
-        let config_card = SpSection::new("Configuration & data")
-            .subtitle("Profiles and app preferences are saved locally in TOML format")
+        let config_card = SpSection::new(t("settings-config-title"))
+            .subtitle(t("settings-config-subtitle"))
             .child(
                 div()
                     .px_3()
@@ -919,7 +969,7 @@ impl DsMasterView {
                             .items_center()
                             .gap_2()
                             .child(
-                                SpButton::new("set-open-cfg", "Open config folder")
+                                SpButton::new("set-open-cfg", t("settings-config-open-folder"))
                                     .secondary()
                                     .small()
                                     .on_click({
@@ -928,7 +978,10 @@ impl DsMasterView {
                                             if let Err(e) = open_config_dir() {
                                                 let _ = view.update(cx, |this, cx| {
                                                     this.set_status_notice(
-                                                        format!("Failed to open folder: {e}"),
+                                                        t_args_str(
+                                                            "settings-config-open-failed",
+                                                            &[("err", e.to_string().into())],
+                                                        ),
                                                         Some(NOTICE_ERROR_TTL),
                                                     );
                                                     cx.notify();
@@ -938,7 +991,7 @@ impl DsMasterView {
                                     }),
                             )
                             .child(
-                                SpButton::new("set-reload-cfg", "Reload from disk")
+                                SpButton::new("set-reload-cfg", t("settings-config-reload"))
                                     .secondary()
                                     .small()
                                     .on_click({
@@ -946,6 +999,9 @@ impl DsMasterView {
                                         move |window, cx| {
                                             let _ = view.update(cx, |this, cx| {
                                                 this.config = load_config();
+                                                crate::i18n::set_language(
+                                                    this.config.language.as_deref(),
+                                                );
                                                 this.sync_theme(window.appearance(), cx);
                                                 this.sync_picker_hsv();
                                                 if let Some(engine) = &this.engine {
@@ -958,7 +1014,7 @@ impl DsMasterView {
                                                 }
                                                 this.sync_tray_state();
                                                 this.set_status_notice(
-                                                    "Configuration reloaded",
+                                                    t("settings-config-reloaded"),
                                                     Some(NOTICE_TTL),
                                                 );
                                                 cx.refresh_windows();
@@ -968,7 +1024,7 @@ impl DsMasterView {
                             ),
                     )
                     .child(
-                        SpButton::new("set-reset-cfg", "Reset all settings")
+                        SpButton::new("set-reset-cfg", t("settings-config-reset"))
                             .negative()
                             .small()
                             .on_click({
@@ -976,6 +1032,7 @@ impl DsMasterView {
                                 move |window, cx| {
                                     let _ = view.update(cx, |this, cx| {
                                         this.config = AppConfig::default();
+                                        crate::i18n::set_language(this.config.language.as_deref());
                                         this.sync_theme(window.appearance(), cx);
                                         this.sync_picker_hsv();
                                         if let Some(engine) = &this.engine {
@@ -987,7 +1044,7 @@ impl DsMasterView {
                                         let _ = save_config(&this.config);
                                         this.sync_tray_state();
                                         this.set_status_notice(
-                                            "Settings reset to defaults",
+                                            t("settings-config-reset-done"),
                                             Some(NOTICE_TTL),
                                         );
                                         cx.refresh_windows();
@@ -1005,15 +1062,17 @@ impl DsMasterView {
             div()
                 .child(SpStatusLight::new(
                     if checking_updates {
-                        "Checking…"
+                        t("settings-updates-checking")
                     } else {
-                        active_upd_phase.unwrap_or("Updating…")
+                        active_upd_phase
+                            .clone()
+                            .unwrap_or_else(|| t("settings-updates-updating"))
                     },
                     StatusTone::Informative,
                 ))
                 .into_any_element()
         } else {
-            SpButton::new("set-check-updates", "Check now")
+            SpButton::new("set-check-updates", t("settings-updates-check-now"))
                 .secondary()
                 .small()
                 .on_click({
@@ -1029,7 +1088,8 @@ impl DsMasterView {
 
         let mut version_badges = div().flex().items_center().gap_3();
         if let Some(msg) = self.update_status_text.as_ref() {
-            let tone = if self.available_update.is_none() && msg.starts_with("Up to date") {
+            let up_to_date = t_str("updater-up-to-date");
+            let tone = if self.available_update.is_none() && msg == &up_to_date {
                 StatusTone::Positive
             } else {
                 StatusTone::Informative
@@ -1073,7 +1133,7 @@ impl DsMasterView {
                 .items_center()
                 .gap_2()
                 .child(
-                    SpButton::new("set-release-notes", "Release notes")
+                    SpButton::new("set-release-notes", t("banner-update-release-notes"))
                         .secondary()
                         .small()
                         .on_click({
@@ -1092,7 +1152,7 @@ impl DsMasterView {
                 actions = actions.child(SpStatusLight::new(label, StatusTone::Informative));
             } else {
                 actions = actions.child(
-                    SpButton::new("set-install-update", "Update & restart")
+                    SpButton::new("set-install-update", t("banner-update-install"))
                         .accent()
                         .small()
                         .on_click({
@@ -1106,14 +1166,17 @@ impl DsMasterView {
                 );
             }
             SpInlineAlert::new(
-                format!("DSMaster v{} is ready", rel.version),
+                t_args(
+                    "settings-updates-ready",
+                    &[("version", rel.version.as_str().into())],
+                ),
                 StatusTone::Informative,
             )
-            .body("Verified via GitHub Releases SHA-256 checksums.")
+            .body(t("settings-updates-verified"))
             .action(actions)
         });
 
-        let updates_card = SpSection::new("Updates")
+        let updates_card = SpSection::new(t("settings-updates-title"))
             .action(check_action)
             .child(
                 div()
@@ -1122,7 +1185,7 @@ impl DsMasterView {
                     .gap_2()
                     .child(
                         SpSettingRow::new(
-                            "Check for updates on startup",
+                            t("settings-updates-auto-title"),
                             SpSwitch::new("set-auto-upd-sw", self.config.auto_check_updates)
                                 .emphasized(true)
                                 .on_change({
@@ -1135,11 +1198,11 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description("Quietly check GitHub Releases for new DSMaster versions"),
+                        .description(t("settings-updates-auto-desc")),
                     )
                     .child(
-                        SpSettingRow::new("Installed version", version_badges)
-                            .description("Source: GitHub Releases (tassak-dozu/DSMaster)"),
+                        SpSettingRow::new(t("settings-updates-installed-title"), version_badges)
+                            .description(t("settings-updates-installed-desc")),
                     ),
             )
             .when_some(update_release_banner, |sec, alert| sec.child(alert));
@@ -1211,9 +1274,9 @@ impl DsMasterView {
                 }),
         );
 
-        let power_notif_card = SpSection::new("Notifications")
+        let power_notif_card = SpSection::new(t("settings-notif-title"))
             .action(
-                SpButton::new("set-test-popup", "Test popup")
+                SpButton::new("set-test-popup", t("settings-notif-test"))
                     .secondary()
                     .small()
                     .on_click({
@@ -1237,7 +1300,7 @@ impl DsMasterView {
                                         sample.battery_status,
                                     );
                                     tray.show_notification(
-                                        format!("{model} Connected"),
+                                        t_args_str("toast-connected", &[("model", model.into())]),
                                         body,
                                         false,
                                     );
@@ -1253,7 +1316,7 @@ impl DsMasterView {
                     .gap_2()
                     .child(
                         SpSettingRow::new(
-                            "Desktop notifications",
+                            t("settings-notif-desktop-title"),
                             SpSwitch::new("set-notif-all-sw", notif_on)
                                 .emphasized(true)
                                 .on_change({
@@ -1266,13 +1329,11 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description(
-                            "Show notifications when controllers connect, disconnect, or run low",
-                        ),
+                        .description(t("settings-notif-desktop-desc")),
                     )
                     .child(
                         SpSettingRow::new(
-                            "Custom popup notifications",
+                            t("settings-notif-custom-title"),
                             SpSwitch::new("set-notif-custom-sw", notif_on && custom_popup_on)
                                 .on_change({
                                     let view = view_weak.clone();
@@ -1287,11 +1348,11 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description(platform_text::CUSTOM_POPUP_DESC),
+                        .description(platform_text::custom_popup_desc()),
                     )
                     .child(
                         SpSettingRow::new(
-                            "Custom popup sound effect",
+                            t("settings-notif-sound-title"),
                             SpSwitch::new("set-notif-sound-sw", popup_sound_active).on_change({
                                 let view = view_weak.clone();
                                 move |checked, _, cx| {
@@ -1302,11 +1363,11 @@ impl DsMasterView {
                                 }
                             }),
                         )
-                        .description("Play the custom chime when the controller popup appears"),
+                        .description(t("settings-notif-sound-desc")),
                     )
                     .child(
                         SpSlider::new("set-popup-vol-slider", cur_popup_volume as f32 / 100.0)
-                            .label("Popup chime volume")
+                            .label(t("settings-notif-vol-label"))
                             .value_text(format!("{cur_popup_volume}%"))
                             .step(0.05)
                             .accent()
@@ -1351,13 +1412,14 @@ impl DsMasterView {
                     )
                     .child(SpDivider::horizontal())
                     .child(
-                        SpSettingRow::new("Custom popup size", scale_group)
-                            .description(format!("Current scale: {cur_popup_scale}%")),
+                        SpSettingRow::new(t("settings-notif-size-title"), scale_group).description(
+                            t_args("settings-notif-size-desc", &[("scale", cur_popup_scale.into())]),
+                        ),
                     )
                     .child(SpDivider::horizontal())
                     .child(
                         SpSettingRow::new(
-                            "Connect & disconnect alerts",
+                            t("settings-notif-conn-title"),
                             SpSwitch::new("set-notif-conn-sw", notif_on && notif_conn_on)
                                 .on_change({
                                     let view = view_weak.clone();
@@ -1372,11 +1434,11 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description("Notify when a DualSense connects or disconnects"),
+                        .description(t("settings-notif-conn-desc")),
                     )
                     .child(
                         SpSettingRow::new(
-                            "Low battery alerts",
+                            t("settings-notif-low-title"),
                             SpSwitch::new("set-notif-low-sw", notif_on && notif_low_on).on_change({
                                 let view = view_weak.clone();
                                 move |checked, _, cx| {
@@ -1390,7 +1452,7 @@ impl DsMasterView {
                                 }
                             }),
                         )
-                        .description("Warn when battery drops to your low-battery threshold"),
+                        .description(t("settings-notif-low-desc")),
                     ),
             );
 
@@ -1409,55 +1471,62 @@ impl DsMasterView {
             .unwrap_or_default();
 
         let (dsu_tone, dsu_status_text) = if !dsu_on {
-            (StatusTone::Neutral, "Off".to_owned())
+            (StatusTone::Neutral, t_str("state-off"))
         } else if let Some(err) = dsu_status.last_error.as_ref() {
             (StatusTone::Negative, err.clone())
         } else if dsu_status.running {
             (
                 StatusTone::Positive,
-                format!(
-                    "Listening 127.0.0.1:{} · {} client{}",
-                    dsu_status.port,
-                    dsu_status.subscriber_count,
-                    if dsu_status.subscriber_count == 1 {
-                        ""
-                    } else {
-                        "s"
-                    }
+                t_args_str(
+                    "settings-dsu-listening",
+                    &[
+                        ("port", dsu_status.port.into()),
+                        ("clients", dsu_status.subscriber_count.into()),
+                    ],
                 ),
             )
         } else {
             (
                 StatusTone::Informative,
-                format!("Starting on :{}", self.config.dsu_port),
+                t_args_str(
+                    "settings-starting-on-port",
+                    &[("port", self.config.dsu_port.into())],
+                ),
             )
         };
 
         let (dsx_tone, dsx_status_text) = if !dsx_on {
-            (StatusTone::Neutral, "Off".to_owned())
+            (StatusTone::Neutral, t_str("state-off"))
         } else if let Some(err) = dsx_status.last_error.as_ref() {
             (StatusTone::Negative, err.clone())
         } else if dsx_status.running {
             let state_label = if dsx_status.override_active {
-                "Mod override active"
+                t_str("settings-dsx-state-active")
             } else {
-                "Waiting for mods"
+                t_str("settings-dsx-state-waiting")
             };
             (
                 StatusTone::Positive,
-                format!(
-                    "Listening 127.0.0.1:{} · {state_label} ({} pkts)",
-                    dsx_status.port, dsx_status.packets_received
+                t_args_str(
+                    "settings-dsx-listening",
+                    &[
+                        ("port", dsx_status.port.into()),
+                        ("state", state_label.as_str().into()),
+                        ("packets", dsx_status.packets_received.into()),
+                    ],
                 ),
             )
         } else {
             (
                 StatusTone::Informative,
-                format!("Starting on :{}", self.config.dsx_udp_port),
+                t_args_str(
+                    "settings-starting-on-port",
+                    &[("port", self.config.dsx_udp_port.into())],
+                ),
             )
         };
 
-        let integrations_card = SpSection::new("Integrations (CemuHook & DSX Mods)")
+        let integrations_card = SpSection::new(t("settings-integrations-title"))
             .child(
                 div()
                     .flex()
@@ -1465,7 +1534,7 @@ impl DsMasterView {
                     .gap_3()
                     .child(
                         SpSettingRow::new(
-                            "CemuHook / DSU server",
+                            t("settings-dsu-title"),
                             SpSwitch::new("set-dsu-sw", dsu_on)
                                 .emphasized(true)
                                 .on_change({
@@ -1478,15 +1547,13 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description(
-                            "Stream calibrated gyro, accel & touchpad to emulators (Cemu, Dolphin, Ryujinx, RPCS3)",
-                        ),
+                        .description(t("settings-dsu-desc")),
                     )
                     .child(SpStatusLight::new(dsu_status_text, dsu_tone))
                     .child(SpDivider::horizontal())
                     .child(
                         SpSettingRow::new(
-                            "DSX UDP mod server",
+                            t("settings-dsx-title"),
                             SpSwitch::new("set-dsx-udp-sw", dsx_on)
                                 .emphasized(true)
                                 .on_change({
@@ -1499,9 +1566,7 @@ impl DsMasterView {
                                     }
                                 }),
                         )
-                        .description(
-                            "Listen on DSX's UDP port (6969) so game mods can drive adaptive triggers & LEDs",
-                        ),
+                        .description(t("settings-dsx-desc")),
                     )
                     .child(
                         div()
@@ -1512,7 +1577,7 @@ impl DsMasterView {
                             .child(SpStatusLight::new(dsx_status_text, dsx_tone))
                             .when(dsx_on && dsx_status.override_active, |d| {
                                 d.child(
-                                    SpButton::new("set-dsx-reset", "Reset mod override")
+                                    SpButton::new("set-dsx-reset", t("settings-dsx-reset-btn"))
                                         .secondary()
                                         .small()
                                         .on_click({
@@ -1523,7 +1588,7 @@ impl DsMasterView {
                                                         engine.clear_dsx_override();
                                                     }
                                                     this.set_status_notice(
-                                                        "Cleared DSX mod override",
+                                                        t("settings-dsx-reset-notice"),
                                                         Some(NOTICE_TTL),
                                                     );
                                                     cx.notify();
@@ -1566,8 +1631,8 @@ impl DsMasterView {
             .flex_col()
             .gap_4()
             .child(page_header(
-                "Settings",
-                platform_text::SETTINGS_SUBTITLE,
+                t("settings-title"),
+                platform_text::settings_subtitle(),
                 &theme,
             ))
             .child(tabs)

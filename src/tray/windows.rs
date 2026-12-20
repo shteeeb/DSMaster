@@ -890,6 +890,7 @@ mod tests {
             battery_percent: Some(65),
             battery_charging: true,
             separate_battery_icon: false,
+            locale: crate::i18n::Locale::EnUs,
         };
         let tip = state.tooltip();
         assert!(tip.encode_utf16().count() <= 127);

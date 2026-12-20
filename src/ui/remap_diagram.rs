@@ -349,7 +349,7 @@ fn binding_badge(
     mic_controls_sys: bool,
 ) -> String {
     if btn == RemappableButton::MicMute && mic_controls_sys {
-        return platform_text::SYS_MIC_BADGE.to_owned();
+        return platform_text::sys_mic_badge();
     }
     let act = action_map.get(btn);
     if !act.is_none() {

@@ -137,12 +137,12 @@ enum SettingsTab {
 impl SettingsTab {
     const ALL: [Self; 4] = [Self::General, Self::Drivers, Self::Integrations, Self::Updates];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> gpui::SharedString {
         match self {
-            Self::General => "General",
-            Self::Drivers => "Drivers",
-            Self::Integrations => "Integrations",
-            Self::Updates => "Updates & data",
+            Self::General => crate::i18n::t("settings-tab-general"),
+            Self::Drivers => crate::i18n::t_os("settings-tab-drivers"),
+            Self::Integrations => crate::i18n::t("settings-tab-integrations"),
+            Self::Updates => crate::i18n::t("settings-tab-updates"),
         }
     }
 }
@@ -360,18 +360,18 @@ const HAIR_TRIGGER_STEPS: [(&str, u8); 4] =
 const SENSITIVITY_STEPS: [(&str, f32); 4] =
     [("0.5x", 0.5), ("1.0x", 1.0), ("1.5x", 1.5), ("2.0x", 2.0)];
 
-fn trigger_preset_desc(preset: TriggerPreset) -> &'static str {
+fn trigger_preset_desc(preset: TriggerPreset) -> gpui::SharedString {
     match preset {
-        TriggerPreset::Off => "No motorized resistance",
-        TriggerPreset::Soft => "Light continuous spring tension",
-        TriggerPreset::Rigid => "Firm continuous spring tension",
-        TriggerPreset::Weapon => "Crisp snap-break wall halfway down",
-        TriggerPreset::Bow => "Progressive draw tension with string snap-back",
-        TriggerPreset::Slope => "Smoothly ramping resistance across travel",
-        TriggerPreset::Pulse => "Rapid rhythmic vibration feedback",
-        TriggerPreset::Machine => "Dual-amplitude automatic weapon cycling",
-        TriggerPreset::Galloping => "Rhythmic dual-pulse galloping cadence",
-        TriggerPreset::Custom => "Custom adaptive trigger parameters",
+        TriggerPreset::Off => crate::i18n::t("enum-trigger-desc-off"),
+        TriggerPreset::Soft => crate::i18n::t("enum-trigger-desc-soft"),
+        TriggerPreset::Rigid => crate::i18n::t("enum-trigger-desc-rigid"),
+        TriggerPreset::Weapon => crate::i18n::t("enum-trigger-desc-weapon"),
+        TriggerPreset::Bow => crate::i18n::t("enum-trigger-desc-bow"),
+        TriggerPreset::Slope => crate::i18n::t("enum-trigger-desc-slope"),
+        TriggerPreset::Pulse => crate::i18n::t("enum-trigger-desc-pulse"),
+        TriggerPreset::Machine => crate::i18n::t("enum-trigger-desc-machine"),
+        TriggerPreset::Galloping => crate::i18n::t("enum-trigger-desc-galloping"),
+        TriggerPreset::Custom => crate::i18n::t("enum-trigger-desc-custom"),
     }
 }
 
@@ -423,10 +423,20 @@ fn format_connected_notification_body(
     };
     let pct = battery_percent.min(100);
     match battery_status {
-        BatteryStatus::Discharging => format!("{tr} · Battery {pct}%"),
-        BatteryStatus::Charging => format!("{tr} · Battery {pct}% (Charging)"),
-        BatteryStatus::Full => format!("{tr} · Battery 100% (Full)"),
-        BatteryStatus::TempOrVoltageError => format!("{tr} · Battery error"),
+        BatteryStatus::Discharging => crate::i18n::t_args_str(
+            "notif-body-discharging",
+            &[("transport", tr.into()), ("percent", pct.into())],
+        ),
+        BatteryStatus::Charging => crate::i18n::t_args_str(
+            "notif-body-charging",
+            &[("transport", tr.into()), ("percent", pct.into())],
+        ),
+        BatteryStatus::Full => {
+            crate::i18n::t_args_str("notif-body-full", &[("transport", tr.into())])
+        }
+        BatteryStatus::TempOrVoltageError => {
+            crate::i18n::t_args_str("notif-body-error", &[("transport", tr.into())])
+        }
         BatteryStatus::Unknown => tr.to_owned(),
     }
 }
@@ -776,6 +786,7 @@ fn build_tray_state_from(
         battery_percent,
         battery_charging,
         separate_battery_icon: config.separate_battery_tray_icon,
+        locale: crate::i18n::current_locale(),
     }
 }
 
@@ -891,7 +902,11 @@ fn check_notifications_for(
                         snap.battery_percent,
                         snap.battery_status,
                     );
-                    tray.show_notification(format!("{model} Connected"), body, false);
+                    tray.show_notification(
+                        crate::i18n::t_args_str("toast-connected", &[("model", model.into())]),
+                        body,
+                        false,
+                    );
                 }
             }
         }
@@ -933,7 +948,11 @@ fn check_notifications_for(
                     Transport::Usb => "USB",
                     Transport::Bluetooth => "Bluetooth",
                 };
-                tray.show_notification(format!("{model} Disconnected"), tr, false);
+                tray.show_notification(
+                    crate::i18n::t_args_str("toast-disconnected", &[("model", model.into())]),
+                    tr,
+                    false,
+                );
             }
         }
     }
@@ -982,8 +1001,14 @@ fn check_notifications_for(
                         "DualSense"
                     };
                     tray.show_notification(
-                        format!("{model} Low Battery ({}%)", snap.battery_percent),
-                        "Connect USB to charge your controller",
+                        crate::i18n::t_args_str(
+                            "notif-low-battery-title",
+                            &[
+                                ("model", model.into()),
+                                ("percent", snap.battery_percent.into()),
+                            ],
+                        ),
+                        crate::i18n::t_str("notif-low-battery-body"),
                         true,
                     );
                 }
@@ -2309,7 +2334,7 @@ impl DsMasterView {
     fn toggle_cloak(&mut self, cx: &mut Context<Self>) {
         if !self.hidhide_available {
             self.set_status_notice(
-                platform_text::CLOAK_UNAVAILABLE_NOTICE,
+                platform_text::cloak_unavailable_notice(),
                 Some(NOTICE_ERROR_TTL),
             );
             cx.notify();
@@ -2325,7 +2350,7 @@ impl DsMasterView {
                 }
                 Err(e) => {
                     self.set_status_notice(
-                        format!("{}: {e}", platform_text::CLOAK_ERROR_PREFIX),
+                        format!("{}: {e}", platform_text::cloak_error_prefix()),
                         Some(NOTICE_ERROR_TTL),
                     );
                 }
@@ -2681,17 +2706,29 @@ impl DsMasterView {
                 }
                 let ver = rel.version.clone();
                 self.available_update = Some(rel);
-                self.update_status_text = Some(format!("DSMaster v{ver} is available"));
+                self.update_status_text = Some(crate::i18n::t_args_str(
+                    "banner-update-title",
+                    &[("version", ver.as_str().into())],
+                ));
                 if manual {
-                    self.set_status_notice(format!("Update available: v{ver}"), Some(NOTICE_TTL));
+                    self.set_status_notice(
+                        crate::i18n::t_args_str(
+                            "updater-available-notice",
+                            &[("version", ver.as_str().into())],
+                        ),
+                        Some(NOTICE_TTL),
+                    );
                 }
             }
             UpdateCheckOutcome::UpToDate => {
                 self.available_update = None;
-                self.update_status_text = Some("Up to date".to_owned());
+                self.update_status_text = Some(crate::i18n::t_str("updater-up-to-date"));
                 if manual {
                     self.set_status_notice(
-                        format!("DSMaster v{CURRENT_VERSION} is up to date"),
+                        crate::i18n::t_args_str(
+                            "updater-up-to-date-notice",
+                            &[("version", CURRENT_VERSION.into())],
+                        ),
                         Some(NOTICE_TTL),
                     );
                 }
@@ -2716,8 +2753,12 @@ impl DsMasterView {
         let ver = release.version.clone();
         self.update_install = Some(UpdateInstallJob::spawn(release));
         self.last_update_phase = Some(UpdateInstallPhase::Downloading);
-        self.update_status_text = Some(format!("Downloading DSMaster v{ver}…"));
-        self.set_status_notice(format!("Downloading DSMaster v{ver}..."), None);
+        let msg = crate::i18n::t_args_str(
+            "updater-downloading",
+            &[("version", ver.as_str().into())],
+        );
+        self.update_status_text = Some(msg.clone());
+        self.set_status_notice(msg, None);
         cx.notify();
     }
 
@@ -2734,18 +2775,30 @@ impl DsMasterView {
         match phase {
             UpdateInstallPhase::Downloading => {
                 self.last_update_phase = Some(UpdateInstallPhase::Downloading);
-                self.update_status_text = Some(format!("Downloading DSMaster v{ver}…"));
-                self.set_status_notice(format!("Downloading DSMaster v{ver}..."), None);
+                let msg = crate::i18n::t_args_str(
+                    "updater-downloading",
+                    &[("version", ver.as_str().into())],
+                );
+                self.update_status_text = Some(msg.clone());
+                self.set_status_notice(msg, None);
             }
             UpdateInstallPhase::Verifying => {
                 self.last_update_phase = Some(UpdateInstallPhase::Verifying);
-                self.update_status_text = Some(format!("Verifying SHA-256 checksum for v{ver}…"));
-                self.set_status_notice(format!("Verifying DSMaster v{ver} checksum..."), None);
+                let msg = crate::i18n::t_args_str(
+                    "updater-verifying",
+                    &[("version", ver.as_str().into())],
+                );
+                self.update_status_text = Some(msg.clone());
+                self.set_status_notice(msg, None);
             }
             UpdateInstallPhase::Extracting => {
                 self.last_update_phase = Some(UpdateInstallPhase::Extracting);
-                self.update_status_text = Some(format!("Extracting DSMaster v{ver}…"));
-                self.set_status_notice(format!("Extracting DSMaster v{ver}..."), None);
+                let msg = crate::i18n::t_args_str(
+                    "updater-extracting",
+                    &[("version", ver.as_str().into())],
+                );
+                self.update_status_text = Some(msg.clone());
+                self.set_status_notice(msg, None);
             }
             UpdateInstallPhase::ReadyToRestart(prepared) => {
                 self.update_install = None;
@@ -2765,7 +2818,10 @@ impl DsMasterView {
                     Err(err) => {
                         self.update_status_text = Some(err.clone());
                         self.set_status_notice(
-                            format!("Update failed: {err}"),
+                            crate::i18n::t_args_str(
+                                "updater-failed",
+                                &[("err", err.as_str().into())],
+                            ),
                             Some(NOTICE_ERROR_TTL),
                         );
                     }
@@ -2775,19 +2831,22 @@ impl DsMasterView {
                 self.update_install = None;
                 self.last_update_phase = None;
                 self.update_status_text = Some(err.clone());
-                self.set_status_notice(format!("Update failed: {err}"), Some(NOTICE_ERROR_TTL));
+                self.set_status_notice(
+                    crate::i18n::t_args_str("updater-failed", &[("err", err.as_str().into())]),
+                    Some(NOTICE_ERROR_TTL),
+                );
             }
         }
         true
     }
 
-    fn update_install_label(&self) -> Option<&'static str> {
+    fn update_install_label(&self) -> Option<gpui::SharedString> {
         self.update_install.as_ref().map(|job| match job.phase() {
-            UpdateInstallPhase::Downloading => "Downloading…",
-            UpdateInstallPhase::Verifying => "Verifying…",
-            UpdateInstallPhase::Extracting => "Extracting…",
-            UpdateInstallPhase::ReadyToRestart(_) => "Restarting…",
-            UpdateInstallPhase::Failed(_) => "Failed",
+            UpdateInstallPhase::Downloading => crate::i18n::t("updater-phase-downloading"),
+            UpdateInstallPhase::Verifying => crate::i18n::t("updater-phase-verifying"),
+            UpdateInstallPhase::Extracting => crate::i18n::t("updater-phase-extracting"),
+            UpdateInstallPhase::ReadyToRestart(_) => crate::i18n::t("updater-phase-restarting"),
+            UpdateInstallPhase::Failed(_) => crate::i18n::t("updater-phase-failed"),
         })
     }
 
@@ -2921,6 +2980,17 @@ impl DsMasterView {
         self.config.theme_accent = accent;
         self.sync_theme(window.appearance(), cx);
         self.commit_config(cx);
+    }
+
+    pub(crate) fn set_language(&mut self, language: Option<String>, cx: &mut Context<Self>) {
+        if self.config.language == language {
+            return;
+        }
+        self.config.language = language;
+        crate::i18n::set_language(self.config.language.as_deref());
+        self.commit_config(cx);
+        self.sync_tray_state();
+        cx.refresh_windows();
     }
 
     fn sync_picker_hsv(&mut self) {

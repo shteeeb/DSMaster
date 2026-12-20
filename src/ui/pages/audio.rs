@@ -2,6 +2,7 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 
 use crate::emu::EmulationMode;
 use crate::engine::Engine;
+use crate::i18n::t;
 use crate::protocol::{BtAudioRoute, BtMicRoute, Transport};
 use crate::ui::platform_text;
 use crate::ui::spectrum::{
@@ -22,7 +23,7 @@ impl DsMasterView {
 
         let mic_gain_row = self.render_sp_slider(
             "bt-mic-gain-slider",
-            "Microphone gain",
+            t("audio-mic-gain"),
             format!("{}%", (profile.bt_mic_gain * 100.0).round() as u32),
             (profile.bt_mic_gain / 2.0).clamp(0.0, 1.0),
             0.05,
@@ -34,7 +35,7 @@ impl DsMasterView {
 
         let spk_vol_row = self.render_sp_slider(
             "bt-spk-vol-slider",
-            "Speaker volume",
+            t("audio-speaker-volume"),
             format!("{}%", (profile.bt_speaker_volume * 100.0).round() as u32),
             profile.bt_speaker_volume,
             0.05,
@@ -46,7 +47,7 @@ impl DsMasterView {
 
         let hap_gain_row = self.render_sp_slider(
             "bt-hap-gain-slider",
-            "Haptics intensity",
+            t("audio-haptics-intensity"),
             format!("{}%", (profile.bt_haptics_gain * 100.0).round() as u32),
             profile.bt_haptics_gain,
             0.05,
@@ -106,24 +107,24 @@ impl DsMasterView {
             .is_some_and(Engine::is_cloak_enabled);
 
         let mic_hint = if snap.mic_muted_hw {
-            "Muted on controller — press the mute button to unmute."
+            t("audio-mic-hint-muted")
         } else if snap.mic_connected {
-            "3.5 mm headset microphone detected."
+            t("audio-mic-hint-headset")
         } else {
-            "Opens automatically when an app records from the DualSense microphone."
+            t("audio-mic-hint-auto")
         };
         #[cfg(target_os = "linux")]
         let mic_hint = if snap.active && snap.transport == Transport::Bluetooth {
             if snap.bt_mic_driver_conflict {
-                "Bluetooth mic paused: the Linux controller driver treats audio as mute-button presses. Use USB for the microphone."
+                t("audio-mic-hint-linux-conflict")
             } else if !profile.virtual_mic_device {
-                "Enable the virtual microphone to see its input level."
+                t("audio-mic-hint-enable-vmic")
             } else if !cloak_on {
-                "Enable controller cloaking to use the Bluetooth microphone."
+                t("audio-mic-hint-enable-cloak")
             } else if snap.mic_muted_hw || snap.mic_connected || snap.bt_mic_streaming {
                 mic_hint
             } else {
-                "Start a mic test or select the DualSense microphone in your recording app."
+                t("audio-mic-hint-start-test")
             }
         } else {
             mic_hint
@@ -143,9 +144,9 @@ impl DsMasterView {
                     SpButton::new(
                         "bt-test-mic",
                         if testing {
-                            "Stop mic test"
+                            t("audio-mic-test-stop")
                         } else {
-                            "Test microphone"
+                            t("audio-mic-test-start")
                         },
                     )
                     .secondary()
@@ -168,19 +169,19 @@ impl DsMasterView {
         #[cfg(not(target_os = "linux"))]
         let mic_test: Option<Div> = None;
 
-        let mut virtual_audio_card = SpSection::new(platform_text::AUDIO_DEVICE_CARD_TITLE);
+        let mut virtual_audio_card = SpSection::new(platform_text::audio_device_card_title());
 
         if cfg!(target_os = "macos") {
             virtual_audio_card = virtual_audio_card.child(
-                SpInlineAlert::new("Unavailable on macOS", StatusTone::Informative)
-                    .body(platform_text::AUDIO_DEVICE_REQUIREMENT),
+                SpInlineAlert::new(t("audio-unavailable-macos"), StatusTone::Informative)
+                    .body(platform_text::audio_device_requirement()),
             );
         } else if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
             virtual_audio_card = virtual_audio_card.child(
-                SpInlineAlert::new("Virtual audio driver required", StatusTone::Informative)
-                    .body(platform_text::AUDIO_DEVICE_REQUIREMENT)
+                SpInlineAlert::new(t("audio-driver-required"), StatusTone::Informative)
+                    .body(platform_text::audio_device_requirement())
                     .action(
-                        SpButton::new("va-open-settings", platform_text::OPEN_DRIVER_SETTINGS)
+                        SpButton::new("va-open-settings", platform_text::open_driver_settings())
                             .secondary()
                             .small()
                             .on_click({
@@ -198,11 +199,11 @@ impl DsMasterView {
 
         if profile.virtual_mic_device && !cloak_on {
             let can_cloak_now = self.hidhide_available && profile.emulation != EmulationMode::None;
-            let mut alert = SpInlineAlert::new("Cloaking recommended", StatusTone::Notice)
-                .body(platform_text::AUDIO_CLOAK_WARNING);
+            let mut alert = SpInlineAlert::new(t("audio-cloak-recommended"), StatusTone::Notice)
+                .body(platform_text::audio_cloak_warning());
             if can_cloak_now {
                 alert = alert.action(
-                    SpButton::new("va-enable-cloak", "Enable cloaking")
+                    SpButton::new("va-enable-cloak", t("audio-enable-cloaking"))
                         .accent()
                         .small()
                         .on_click({
@@ -231,7 +232,7 @@ impl DsMasterView {
             .gap_3()
             .child(
                 SpSettingRow::new(
-                    "Enable DualSense speaker",
+                    t("audio-enable-speaker"),
                     SpSwitch::new("va-speaker-toggle", profile.virtual_speaker_device)
                         .emphasized(true)
                         .disabled(cfg!(target_os = "macos"))
@@ -250,7 +251,7 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description(platform_text::AUDIO_SPEAKER_DESC),
+                .description(platform_text::audio_speaker_desc()),
             )
             .child(SpDivider::horizontal())
             .child(
@@ -263,20 +264,20 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Output route"),
+                            .child(t("audio-output-route")),
                     )
                     .child(route_seg),
             )
             .child(spk_vol_row)
             .child(meter_row(
-                "Speaker output",
+                t("audio-speaker-output"),
                 snap.bt_speaker_level,
                 theme.accent_default,
                 &theme,
             ))
             .child(
                 div().flex().justify_end().child(
-                    SpButton::new("bt-test-speaker", "Test chime")
+                    SpButton::new("bt-test-speaker", t("audio-test-chime"))
                         .secondary()
                         .small()
                         .on_click({
@@ -300,7 +301,7 @@ impl DsMasterView {
             .gap_3()
             .child(
                 SpSettingRow::new(
-                    "Enable DualSense microphone",
+                    t("audio-enable-mic"),
                     SpSwitch::new("va-mic-toggle", profile.virtual_mic_device)
                         .emphasized(true)
                         .disabled(cfg!(target_os = "macos"))
@@ -330,7 +331,7 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description(platform_text::AUDIO_MIC_DESC),
+                .description(platform_text::audio_mic_desc()),
             )
             .child(SpDivider::horizontal())
             .child(
@@ -343,13 +344,13 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Input route"),
+                            .child(t("audio-input-route")),
                     )
                     .child(mic_route_seg),
             )
             .child(mic_gain_row)
             .child(meter_row(
-                "Microphone input",
+                t("audio-mic-input"),
                 self.mic_meter_level().unwrap_or(snap.bt_mic_level),
                 theme.positive,
                 &theme,
@@ -360,7 +361,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(theme.text_muted))
-                        .child(platform_text::USB_MIC_NOTE),
+                        .child(platform_text::usb_mic_note()),
                 )
             })
             .child(
@@ -385,9 +386,9 @@ impl DsMasterView {
                     .child(mic_col),
             );
 
-        let haptics_card = SpSection::new("Bluetooth HD haptics")
+        let haptics_card = SpSection::new(t("audio-bt-haptics-card"))
             .action(
-                SpButton::new("bt-test-haptics", "Test HD haptics")
+                SpButton::new("bt-test-haptics", t("audio-test-haptics"))
                     .secondary()
                     .small()
                     .on_click({
@@ -403,7 +404,7 @@ impl DsMasterView {
             )
             .child(
                 SpSettingRow::new(
-                    "Audio-to-Haptics",
+                    t("audio-a2h-title"),
                     SpSwitch::new("bt-hap-toggle", profile.bt_haptics_enabled)
                         .emphasized(true)
                         .on_change({
@@ -417,13 +418,11 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description(
-                    "Vibrate the controller in sync with PC bass and sound effects (replaces standard game rumble)",
-                ),
+                .description(t("audio-a2h-desc")),
             )
             .child(hap_gain_row)
             .child(meter_row(
-                "Haptics output",
+                t("audio-haptics-output"),
                 snap.bt_haptics_level,
                 theme.notice,
                 &theme,
@@ -443,7 +442,7 @@ impl DsMasterView {
                             .text_size(px(20.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme.gray_900))
-                            .child("Audio & mic"),
+                            .child(t("audio-title")),
                     )
                     .child(self.render_raw_output_toggle(cx)),
             )

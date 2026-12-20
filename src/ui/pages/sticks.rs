@@ -1,6 +1,7 @@
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::engine::profile::{DeadzoneShape, ResponseCurve, StickTuning};
+use crate::i18n::t;
 use crate::ui::spectrum::{
     SpActionButton, SpActionGroup, SpDivider, SpPicker, SpSection, SpSegmentedControl,
     SpSettingRow,
@@ -13,7 +14,7 @@ impl DsMasterView {
     #[allow(clippy::too_many_arguments)]
     fn render_stick_card(
         &self,
-        title: &'static str,
+        title: SharedString,
         prefix: &'static str,
         tuning: StickTuning,
         raw: [u8; 2],
@@ -41,7 +42,7 @@ impl DsMasterView {
 
         let dz_row = self.render_sp_slider(
             format!("{prefix}-dz-slider"),
-            "Inner deadzone",
+            t("sticks-inner-dz"),
             format!("{}%", (tuning.deadzone * 100.0).round() as u32),
             tuning.deadzone / MAX_STICK_DZ,
             0.01 / MAX_STICK_DZ,
@@ -53,7 +54,7 @@ impl DsMasterView {
 
         let mut outer_row = self.render_sp_slider(
             format!("{prefix}-outer-slider"),
-            "Outer deadzone",
+            t("sticks-outer-dz"),
             format!("{}%", (tuning.outer_deadzone * 100.0).round() as u32),
             tuning.outer_deadzone / MAX_OUTER_DZ,
             0.01 / MAX_OUTER_DZ,
@@ -68,7 +69,7 @@ impl DsMasterView {
 
         let adz_row = self.render_sp_slider(
             format!("{prefix}-adz-slider"),
-            "Anti-deadzone",
+            t("sticks-anti-dz"),
             format!("{}%", (tuning.anti_deadzone * 100.0).round() as u32),
             tuning.anti_deadzone / MAX_STICK_DZ,
             0.01 / MAX_STICK_DZ,
@@ -134,7 +135,7 @@ impl DsMasterView {
         let invert_group = SpActionGroup::new()
             .child(
                 SpActionButton::new(SharedString::from(format!("{prefix}-invx")))
-                    .label("Invert X")
+                    .label(t("sticks-invert-x"))
                     .small()
                     .selected(tuning.invert_x)
                     .on_click({
@@ -154,7 +155,7 @@ impl DsMasterView {
             )
             .child(
                 SpActionButton::new(SharedString::from(format!("{prefix}-invy")))
-                    .label("Invert Y")
+                    .label(t("sticks-invert-y"))
                     .small()
                     .selected(tuning.invert_y)
                     .on_click({
@@ -177,7 +178,7 @@ impl DsMasterView {
         if is_left {
             header_actions = header_actions.child(
                 SpActionButton::new("ls-copy-to-right")
-                    .label("Copy L → R")
+                    .label(t("sticks-copy-l-to-r"))
                     .small()
                     .on_click({
                         let view = view_weak.clone();
@@ -193,7 +194,7 @@ impl DsMasterView {
         }
         header_actions = header_actions.child(
             SpActionButton::new(SharedString::from(format!("{prefix}-reset")))
-                .label("Reset")
+                .label(t("action-reset"))
                 .small()
                 .on_click({
                     let view = view_weak;
@@ -233,9 +234,9 @@ impl DsMasterView {
                     .child(outer_row)
                     .child(adz_row)
                     .child(SpDivider::horizontal())
-                    .child(SpSettingRow::new("Deadzone shape", shape_seg))
-                    .child(SpSettingRow::new("Response curve", curve_picker))
-                    .child(SpSettingRow::new("Axis inversion", invert_group)),
+                    .child(SpSettingRow::new(t("sticks-dz-shape"), shape_seg))
+                    .child(SpSettingRow::new(t("sticks-response-curve"), curve_picker))
+                    .child(SpSettingRow::new(t("sticks-axis-inversion"), invert_group)),
             );
 
         div()
@@ -253,7 +254,7 @@ impl DsMasterView {
         let connected = !self.handles.is_empty();
 
         let left_card = self.render_stick_card(
-            "Left thumbstick",
+            t("sticks-left-title"),
             "ls",
             profile.left_stick,
             snap.raw_left_stick,
@@ -263,7 +264,7 @@ impl DsMasterView {
             cx,
         );
         let right_card = self.render_stick_card(
-            "Right thumbstick",
+            t("sticks-right-title"),
             "rs",
             profile.right_stick,
             snap.raw_right_stick,
@@ -294,13 +295,13 @@ impl DsMasterView {
                                     .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(color(theme.gray_900))
-                                    .child("Sticks & response curves"),
+                                    .child(t("sticks-title")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(color(theme.text_muted))
-                                    .child("Teal: inner deadzone · Silver: anti-deadzone · Green: outer saturation"),
+                                    .child(t("sticks-subtitle")),
                             ),
                     )
                     .child(
@@ -311,7 +312,7 @@ impl DsMasterView {
                             .gap_3()
                             .child(
                                 SpActionButton::new("st-swap-sticks")
-                                    .label("Swap L/R sticks")
+                                    .label(t("sticks-swap-lr"))
                                     .small()
                                     .selected(profile.swap_sticks)
                                     .on_click({

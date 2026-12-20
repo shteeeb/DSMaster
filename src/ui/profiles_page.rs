@@ -21,6 +21,7 @@ use super::{DsMasterView, NOTICE_ERROR_TTL, NOTICE_TTL};
 use crate::emu::EmulationMode;
 use crate::engine::profiles_store::NamedProfile;
 use crate::engine::{RunningApp, exe_icon, known_exe_path, remember_exe_path, running_apps};
+use crate::i18n::{t, t_args, t_args_str, t_str};
 use crate::protocol::Transport;
 
 const LIST_W: f32 = 248.0;
@@ -117,7 +118,13 @@ impl DsMasterView {
             }
         }
         if let Some(from) = moved_from {
-            self.set_status_notice(format!("Moved {exe} from '{from}'"), Some(NOTICE_TTL));
+            self.set_status_notice(
+                t_args_str(
+                    "profiles-moved-game",
+                    &[("exe", exe.as_str().into()), ("from", from.as_str().into())],
+                ),
+                Some(NOTICE_TTL),
+            );
         }
         self.game_picker = None;
         self.commit_config(cx);
@@ -136,7 +143,7 @@ impl DsMasterView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Link game".into()),
+            prompt: Some(t("profiles-link-game-prompt")),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
@@ -152,7 +159,7 @@ impl DsMasterView {
 
     fn import_profile_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(raw) = cx.read_from_clipboard().and_then(|i| i.text()) else {
-            self.set_status_notice("Clipboard has no text to import", Some(NOTICE_TTL));
+            self.set_status_notice(t("profiles-clipboard-empty"), Some(NOTICE_TTL));
             cx.notify();
             return;
         };
@@ -160,21 +167,18 @@ impl DsMasterView {
             toml::from_str::<crate::engine::ControllerProfile>(&raw)
                 .ok()
                 .map(|settings| NamedProfile {
-                    name: "Imported".to_owned(),
+                    name: t_str("profiles-imported-default-name"),
                     games: Vec::new(),
                     settings,
                 })
         });
         let Some(mut prof) = imported else {
-            self.set_status_notice(
-                "Clipboard is not valid DSMaster profile TOML",
-                Some(NOTICE_ERROR_TTL),
-            );
+            self.set_status_notice(t("profiles-clipboard-invalid"), Some(NOTICE_ERROR_TTL));
             cx.notify();
             return;
         };
         let base_name = if prof.name.trim().is_empty() {
-            "Imported".to_owned()
+            t_str("profiles-imported-default-name")
         } else {
             prof.name.trim().to_owned()
         };
@@ -186,22 +190,22 @@ impl DsMasterView {
         self.set_controller_profile(self.edit_mac(), Some(name.clone()));
         self.profile_view = None;
         self.commit_config(cx);
-        self.set_status_notice(format!("Imported profile '{name}'"), Some(NOTICE_TTL));
+        self.set_status_notice(
+            t_args_str("profiles-imported-notice", &[("name", name.as_str().into())]),
+            Some(NOTICE_TTL),
+        );
         cx.notify();
     }
 
     pub(super) fn import_profiles_from_dsx(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = crate::engine::dsx_import::find_savefile() else {
-            self.set_status_notice(
-                "DSX is not installed in any Steam library",
-                Some(NOTICE_ERROR_TTL),
-            );
+            self.set_status_notice(t("profiles-dsx-not-installed"), Some(NOTICE_ERROR_TTL));
             cx.notify();
             return;
         };
         let imported = crate::engine::dsx_import::import_profiles(&dir);
         if imported.is_empty() {
-            self.set_status_notice("No DSX profiles found", Some(NOTICE_ERROR_TTL));
+            self.set_status_notice(t("profiles-dsx-none-found"), Some(NOTICE_ERROR_TTL));
             cx.notify();
             return;
         }
@@ -224,7 +228,10 @@ impl DsMasterView {
         }
         self.profile_view = None;
         self.commit_config(cx);
-        self.set_status_notice(format!("Imported {count} DSX profile(s)"), Some(NOTICE_TTL));
+        self.set_status_notice(
+            t_args_str("profiles-dsx-imported", &[("count", count.into())]),
+            Some(NOTICE_TTL),
+        );
         cx.notify();
     }
 
@@ -266,11 +273,14 @@ impl DsMasterView {
             Ok(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.set_status_notice(
-                    format!("Copied '{name}' to the clipboard"),
+                    t_args_str("profiles-copied-toml", &[("name", name.into())]),
                     Some(NOTICE_TTL),
                 );
             }
-            Err(e) => self.set_status_notice(format!("Export failed: {e}"), Some(NOTICE_ERROR_TTL)),
+            Err(e) => self.set_status_notice(
+                t_args_str("profiles-export-failed", &[("err", e.to_string().into())]),
+                Some(NOTICE_ERROR_TTL),
+            ),
         }
         cx.notify();
     }
@@ -318,11 +328,14 @@ impl DsMasterView {
                             .text_size(px(22.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme.gray_900))
-                            .child("Profiles"),
+                            .child(t("profiles-title")),
                     )
-                    .child(div().text_sm().text_color(color(theme.text_muted)).child(
-                        "Settings for each game, switched automatically when the game is focused",
-                    )),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(color(theme.text_muted))
+                            .child(t("profiles-subtitle")),
+                    ),
             )
             .child(
                 div()
@@ -343,7 +356,7 @@ impl DsMasterView {
                             .child(
                                 SpSwitch::new("prof-auto-sw", self.config.auto_switch_profiles)
                                     .emphasized(true)
-                                    .label("Auto-switch")
+                                    .label(t("profiles-auto-switch"))
                                     .on_change({
                                         let view = view_weak.clone();
                                         move |checked, _, cx| {
@@ -356,7 +369,7 @@ impl DsMasterView {
                             ),
                     )
                     .child(
-                        SpButton::new("prof-import-btn", "Import")
+                        SpButton::new("prof-import-btn", t("action-import"))
                             .secondary()
                             .small()
                             .on_click({
@@ -369,7 +382,7 @@ impl DsMasterView {
                             }),
                     )
                     .child(
-                        SpButton::new("prof-import-dsx-btn", "Import DSX")
+                        SpButton::new("prof-import-dsx-btn", t("profiles-import-dsx"))
                             .secondary()
                             .small()
                             .on_click({
@@ -382,7 +395,7 @@ impl DsMasterView {
                             }),
                     )
                     .child(
-                        SpButton::new("prof-create-btn", "New profile")
+                        SpButton::new("prof-create-btn", t("profiles-new"))
                             .accent()
                             .small()
                             .icon(plus_icon(12.0, theme.accent_fg))
@@ -418,9 +431,9 @@ impl DsMasterView {
             let selected = viewed.as_deref() == Some(p.name.as_str());
             let active = p.name == self.config.active_profile;
             let games = match p.games.len() {
-                0 => "No games".to_owned(),
+                0 => t_str("profiles-no-games"),
                 1 => p.games[0].clone(),
-                n => format!("{n} games"),
+                n => t_args_str("profiles-games-count", &[("count", n.into())]),
             };
             let pick = p.name.clone();
             let row_key = format!("prof-row-in-{}", p.name);
@@ -441,7 +454,7 @@ impl DsMasterView {
                 }
             });
             if active {
-                row = row.trailing(SpStatusLight::new("Active", StatusTone::Positive));
+                row = row.trailing(SpStatusLight::new(t("state-active"), StatusTone::Positive));
             } else {
                 row = row.trailing(
                     div()
@@ -473,25 +486,30 @@ impl DsMasterView {
         let active = name == self.config.active_profile;
 
         let emu = match p.settings.emulation {
-            EmulationMode::Xbox360 => "Xbox 360",
-            EmulationMode::DualShock4 => "DualShock 4",
-            EmulationMode::DualSense => "DualSense",
-            EmulationMode::None => "Passthrough",
+            EmulationMode::Xbox360 => t_str("emu-xbox360"),
+            EmulationMode::DualShock4 => t_str("emu-ds4"),
+            EmulationMode::DualSense => t_str("emu-dualsense"),
+            EmulationMode::None => t_str("emu-passthrough"),
         };
         let remapped = match p.settings.button_map.custom_count() {
-            0 => "Default buttons".to_owned(),
-            n => format!("{n} buttons remapped"),
+            0 => t_str("profiles-default-buttons"),
+            n => t_args_str("profiles-remapped-buttons", &[("count", n.into())]),
         };
-        let summary = format!(
-            "{emu} · {} curve · {remapped}",
-            p.settings.left_stick.curve.label()
+        let curve = p.settings.left_stick.curve.label();
+        let summary = t_args_str(
+            "profiles-summary",
+            &[
+                ("emu", emu.as_str().into()),
+                ("curve", curve.as_ref().into()),
+                ("remapped", remapped.as_str().into()),
+            ],
         );
 
         let activate = name.clone();
         let header_action = if active {
-            SpStatusLight::new("Active profile", StatusTone::Positive).into_any_element()
+            SpStatusLight::new(t("profiles-active-badge"), StatusTone::Positive).into_any_element()
         } else {
-            SpButton::new("prof-activate", "Activate")
+            SpButton::new("prof-activate", t("profiles-activate"))
                 .accent()
                 .small()
                 .on_click({
@@ -560,7 +578,7 @@ impl DsMasterView {
                             .pr_1()
                             .text_size(px(13.0))
                             .text_color(color(theme.text_primary))
-                            .child("Pinned"),
+                            .child(t("toolbar-pinned")),
                     )
                     .child(
                         div()
@@ -572,7 +590,7 @@ impl DsMasterView {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(color(theme.bg_control_hover)))
-                            .tooltip(text_tooltip("Unpin: follow the active profile"))
+                            .tooltip(text_tooltip(t("profiles-unpin-tip")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_controller_profile(mac, None);
                                 this.commit_config(cx);
@@ -584,7 +602,7 @@ impl DsMasterView {
                     .pr_2()
                     .text_size(px(13.0))
                     .text_color(color(theme.text_muted))
-                    .child("Following active")
+                    .child(t("profiles-following-active"))
             } else {
                 div().child(
                     div()
@@ -605,7 +623,7 @@ impl DsMasterView {
                             this.set_controller_profile(mac, Some(pick.clone()));
                             this.commit_config(cx);
                         }))
-                        .child("Use here"),
+                        .child(t("profiles-use-here")),
                 )
             };
             list = list.child(
@@ -626,7 +644,11 @@ impl DsMasterView {
                             .items_center()
                             .gap_2p5()
                             .child(gamepad_icon(15.0, theme.text_secondary))
-                            .child(div().text_size(px(13.0)).child(format!("Pad {}", i + 1)))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .child(t_args("sidebar-pad", &[("index", (i + 1).into())])),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -654,13 +676,13 @@ impl DsMasterView {
                             div()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Controllers"),
+                                .child(t("profiles-controllers-title")),
                         )
                         .child(
                             div()
                                 .text_size(px(13.0))
                                 .text_color(color(theme.text_muted))
-                                .child("A pinned controller keeps this profile when games switch the others."),
+                                .child(t("profiles-controllers-desc")),
                         ),
                 )
                 .child(list),
@@ -672,7 +694,11 @@ impl DsMasterView {
         let view_weak = cx.entity().downgrade();
         let open = self.game_picker.is_some();
         let mut toggle_picker = SpActionButton::new("prof-add-game")
-            .label(if open { "Done" } else { "Add game" })
+            .label(if open {
+                t("action-done")
+            } else {
+                t("profiles-add-game")
+            })
             .small()
             .selected(open)
             .on_click({
@@ -707,7 +733,7 @@ impl DsMasterView {
                             div()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Games"),
+                                .child(t("profiles-games-title")),
                         )
                         .child(
                             div()
@@ -718,9 +744,9 @@ impl DsMasterView {
                                     theme.notice
                                 }))
                                 .child(if self.config.auto_switch_profiles {
-                                    "This profile turns on when one of these is focused."
+                                    t("profiles-games-desc-on")
                                 } else {
-                                    "Auto-switch is off, so these games won't switch profiles."
+                                    t("profiles-games-desc-off")
                                 }),
                         ),
                 )
@@ -733,7 +759,7 @@ impl DsMasterView {
                 div()
                     .text_size(px(13.0))
                     .text_color(color(theme.text_muted))
-                    .child("No games linked yet."),
+                    .child(t("profiles-games-empty")),
             );
         }
         for (i, exe) in p.games.iter().enumerate() {
@@ -768,7 +794,7 @@ impl DsMasterView {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(color(theme.bg_control_hover)))
-                            .tooltip(text_tooltip("Remove"))
+                            .tooltip(text_tooltip(t("action-remove")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_game(&profile, &game, cx);
                             }))
@@ -805,7 +831,7 @@ impl DsMasterView {
             .collect();
         let nothing_to_offer = picker.running.is_empty() && recent.is_empty();
 
-        let heading = |text: &'static str| {
+        let heading = |text: SharedString| {
             div()
                 .px_2()
                 .pt_2()
@@ -875,7 +901,7 @@ impl DsMasterView {
                 .when(linked, |d| d.child(check_icon(14.0, theme.accent_default)))
         };
         if !picker.running.is_empty() {
-            list = list.child(heading("RUNNING NOW"));
+            list = list.child(heading(t("profiles-picker-running")));
             for (i, app) in picker.running.iter().enumerate() {
                 list = list.child(item(
                     format!("prof-run-{i}"),
@@ -885,7 +911,7 @@ impl DsMasterView {
             }
         }
         if !recent.is_empty() {
-            list = list.child(heading("RECENTLY USED"));
+            list = list.child(heading(t("profiles-picker-recent")));
             for (i, exe) in recent.into_iter().enumerate() {
                 list = list.child(item(format!("prof-recent-{i}"), exe, None));
             }
@@ -897,7 +923,7 @@ impl DsMasterView {
                     .py_2()
                     .text_size(px(13.0))
                     .text_color(color(theme.text_muted))
-                    .child("Open the game once and it will show up here."),
+                    .child(t("profiles-picker-empty")),
             );
         }
 
@@ -932,7 +958,7 @@ impl DsMasterView {
                         this.browse_for_game(profile.clone(), cx);
                     }))
                     .child(plus_icon(12.0, theme.text_secondary))
-                    .child("Browse for a game's .exe…"),
+                    .child(t("profiles-browse-exe")),
             );
         enter(panel, "prof-picker-in", 200, -6.0, MotionPrefs::reduced(cx))
     }
@@ -953,7 +979,7 @@ impl DsMasterView {
             .items_center()
             .gap_2()
             .child(
-                SpButton::new("prof-dup", "Duplicate")
+                SpButton::new("prof-dup", t("profiles-duplicate"))
                     .secondary()
                     .small()
                     .on_click({
@@ -966,7 +992,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpButton::new("prof-copy", "Copy as TOML")
+                SpButton::new("prof-copy", t("profiles-copy-toml"))
                     .secondary()
                     .small()
                     .on_click({
@@ -979,7 +1005,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpButton::new("prof-reset", "Reset settings")
+                SpButton::new("prof-reset", t("profiles-reset-settings"))
                     .secondary()
                     .small()
                     .on_click({
@@ -1004,10 +1030,13 @@ impl DsMasterView {
                                 .pr_1()
                                 .text_size(px(13.0))
                                 .text_color(color(theme.text_secondary))
-                                .child(format!("Delete “{name}”? This can't be undone.")),
+                                .child(t_args(
+                                    "profiles-delete-confirm-msg",
+                                    &[("name", name.into())],
+                                )),
                         )
                         .child(
-                            SpButton::new("prof-del-cancel", "Cancel")
+                            SpButton::new("prof-del-cancel", t("action-cancel"))
                                 .quiet()
                                 .small()
                                 .on_click({
@@ -1021,7 +1050,7 @@ impl DsMasterView {
                                 }),
                         )
                         .child(
-                            SpButton::new("prof-del-confirm", "Confirm delete")
+                            SpButton::new("prof-del-confirm", t("profiles-delete-confirm-btn"))
                                 .negative()
                                 .small()
                                 .icon(trash_icon(13.0, theme.negative))
@@ -1044,7 +1073,7 @@ impl DsMasterView {
                 ));
             } else {
                 row = row.child(
-                    SpButton::new("prof-del", "Delete")
+                    SpButton::new("prof-del", t("action-delete"))
                         .negative()
                         .small()
                         .icon(trash_icon(13.0, theme.negative))

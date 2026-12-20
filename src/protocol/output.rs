@@ -28,11 +28,11 @@ pub enum LedBrightness {
 impl LedBrightness {
     pub const ALL: [Self; 3] = [Self::High, Self::Medium, Self::Low];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::High => "High",
-            Self::Medium => "Medium",
-            Self::Low => "Low",
+            Self::High => crate::i18n::t("enum-led-high"),
+            Self::Medium => crate::i18n::t("enum-led-medium"),
+            Self::Low => crate::i18n::t("enum-led-low"),
         }
     }
 }
@@ -49,11 +49,11 @@ pub enum BtAudioRoute {
 impl BtAudioRoute {
     pub const ALL: [Self; 3] = [Self::Auto, Self::Speaker, Self::Headphones];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Auto => "Auto",
-            Self::Speaker => "Built-in speaker",
-            Self::Headphones => "Headset jack",
+            Self::Auto => crate::i18n::t("enum-bt-audio-auto"),
+            Self::Speaker => crate::i18n::t("enum-bt-audio-speaker"),
+            Self::Headphones => crate::i18n::t("enum-bt-audio-headphones"),
         }
     }
 
@@ -127,11 +127,11 @@ pub enum BtMicRoute {
 impl BtMicRoute {
     pub const ALL: [Self; 3] = [Self::Auto, Self::Internal, Self::Headset];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Auto => "Auto",
-            Self::Internal => "Built-in mic",
-            Self::Headset => "Headset jack",
+            Self::Auto => crate::i18n::t("enum-bt-mic-auto"),
+            Self::Internal => crate::i18n::t("enum-bt-mic-internal"),
+            Self::Headset => crate::i18n::t("enum-bt-mic-headset"),
         }
     }
 

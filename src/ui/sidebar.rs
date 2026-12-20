@@ -13,6 +13,7 @@ use super::spectrum::motion::{BASE_MS, FAST_MS, lerp};
 use super::spectrum::{MotionPrefs, SpActionButton, SpActionGroup, SpDivider, SpNavItem};
 use super::theme::{FONT_MONO, Theme, color};
 use super::{ActivePage, DsMasterView};
+use crate::i18n::{t, t_args};
 
 struct SidebarRailState {
     last_idx: Option<usize>,
@@ -52,7 +53,7 @@ impl DsMasterView {
             .flex_col()
             .gap(px(2.0))
             .child(
-                SpNavItem::new("sidebar-nav-controller", "Controller")
+                SpNavItem::new("sidebar-nav-controller", t("nav-controller"))
                     .icon(gamepad_icon(
                         16.0,
                         if on_ctrl {
@@ -76,7 +77,7 @@ impl DsMasterView {
                     }),
             )
             .child(
-                SpNavItem::new("sidebar-nav-profiles", "Profiles")
+                SpNavItem::new("sidebar-nav-profiles", t("nav-profiles"))
                     .icon(layers_icon(
                         16.0,
                         if on_prof {
@@ -105,7 +106,7 @@ impl DsMasterView {
                     }),
             )
             .child({
-                let mut item = SpNavItem::new("sidebar-nav-settings", "Settings")
+                let mut item = SpNavItem::new("sidebar-nav-settings", t("nav-settings"))
                     .icon(settings_icon(
                         16.0,
                         if on_set {
@@ -138,7 +139,7 @@ impl DsMasterView {
                 let active = idx == self.selected_idx;
                 group = group.child(
                     SpActionButton::new(SharedString::from(format!("sidebar-dev-slot-{idx}")))
-                        .label(format!("Pad {}", idx + 1))
+                        .label(t_args("sidebar-pad", &[("index", (idx + 1).into())]))
                         .small()
                         .selected(active)
                         .on_click({
@@ -165,7 +166,7 @@ impl DsMasterView {
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(theme.gray_700))
-                        .child(format!("Active controller ({count})")),
+                        .child(t_args("sidebar-active-controller", &[("count", count.into())])),
                 )
                 .child(div().flex().flex_wrap().child(group))
         });
@@ -178,7 +179,7 @@ impl DsMasterView {
             }
         };
 
-        let make_sub = |id: &'static str, label: &'static str, icon: Div, target: ActivePage| {
+        let make_sub = |id: &'static str, label: SharedString, icon: Div, target: ActivePage| {
             let active = self.page == target;
             SpNavItem::new(id, label)
                 .icon(icon)
@@ -229,43 +230,43 @@ impl DsMasterView {
             .gap(px(2.0))
             .child(make_sub(
                 "sidebar-sub-overview",
-                "Overview",
+                t("nav-overview"),
                 layers_icon(15.0, sub_icon_col(ActivePage::QuickSettings)),
                 ActivePage::QuickSettings,
             ))
             .child(make_sub(
                 "sidebar-sub-sticks",
-                "Sticks & curves",
+                t("nav-sticks"),
                 stick_icon(15.0, sub_icon_col(ActivePage::Sticks)),
                 ActivePage::Sticks,
             ))
             .child(make_sub(
                 "sidebar-sub-triggers",
-                "Triggers & haptics",
+                t("nav-triggers"),
                 trigger_icon(15.0, sub_icon_col(ActivePage::Triggers)),
                 ActivePage::Triggers,
             ))
             .child(make_sub(
                 "sidebar-sub-audio",
-                "Audio & mic",
+                t("nav-audio"),
                 speaker_icon(15.0, sub_icon_col(ActivePage::Audio)),
                 ActivePage::Audio,
             ))
             .child(make_sub(
                 "sidebar-sub-lighting",
-                "Lighting & LEDs",
+                t("nav-lighting"),
                 sun_icon(15.0, sub_icon_col(ActivePage::Lighting)),
                 ActivePage::Lighting,
             ))
             .child(make_sub(
                 "sidebar-sub-motion",
-                "Motion & remap",
+                t("nav-motion"),
                 gyro_icon(15.0, sub_icon_col(ActivePage::MotionRemap)),
                 ActivePage::MotionRemap,
             ))
             .child(make_sub(
                 "sidebar-sub-devinfo",
-                "Device info",
+                t("nav-device-info"),
                 info_icon(15.0, sub_icon_col(ActivePage::DeviceInfo)),
                 ActivePage::DeviceInfo,
             ));
@@ -310,7 +311,7 @@ impl DsMasterView {
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(theme.gray_700))
-                    .child("Controller"),
+                    .child(t("nav-controller")),
             )
             .child(sub_items);
 

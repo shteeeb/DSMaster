@@ -1,6 +1,7 @@
 use gpui::{ClipboardItem, Context, Div, div, prelude::*};
 
 use super::page_header;
+use crate::i18n::{t, t_args_str, t_str};
 use crate::protocol::{BatteryStatus, Transport};
 use crate::ui::spectrum::{SpButton, SpSection, SpSettingRow, SpStatusLight, StatusTone};
 use crate::ui::theme::Theme;
@@ -18,7 +19,7 @@ impl DsMasterView {
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
         let model_str = if !connected {
-            "Disconnected".to_owned()
+            t_str("state-disconnected")
         } else if snap.is_edge {
             "DualSense Edge".to_owned()
         } else {
@@ -36,7 +37,7 @@ impl DsMasterView {
                 m[0], m[1], m[2], m[3], m[4], m[5]
             )
         } else {
-            "Unavailable".to_owned()
+            t_str("devinfo-unavailable")
         };
         let transport_str = if !connected {
             "—"
@@ -49,29 +50,29 @@ impl DsMasterView {
         let fw_str = if connected && snap.firmware_version != 0 {
             format!("0x{:08X}", snap.firmware_version)
         } else {
-            "Unavailable".to_owned()
+            t_str("devinfo-unavailable")
         };
         let hw_str = if connected && snap.hardware_version != 0 {
             format!("0x{:08X}", snap.hardware_version)
         } else {
-            "Unavailable".to_owned()
+            t_str("devinfo-unavailable")
         };
         let fw_date_raw = String::from_utf8_lossy(&snap.firmware_date);
         let fw_date_trimmed = fw_date_raw.trim_matches('\0').trim();
         let fw_date_str = if connected && !fw_date_trimmed.is_empty() {
             fw_date_trimmed.to_owned()
         } else {
-            "Unavailable".to_owned()
+            t_str("devinfo-unavailable")
         };
         let batt_str = if !connected {
             "—".to_owned()
         } else {
             let st = match snap.battery_status {
-                BatteryStatus::Charging => "Charging",
-                BatteryStatus::Full => "Full",
-                BatteryStatus::Discharging => "Discharging",
-                BatteryStatus::TempOrVoltageError => "Temp/Volt Err",
-                BatteryStatus::Unknown => "Unknown",
+                BatteryStatus::Charging => t_str("state-charging"),
+                BatteryStatus::Full => t_str("devinfo-batt-full"),
+                BatteryStatus::Discharging => t_str("devinfo-batt-discharging"),
+                BatteryStatus::TempOrVoltageError => t_str("devinfo-batt-error"),
+                BatteryStatus::Unknown => t_str("state-unknown"),
             };
             format!("{}% ({st})", snap.battery_percent)
         };
@@ -94,16 +95,16 @@ impl DsMasterView {
             "—".to_owned()
         } else {
             let hp = if snap.headphone_connected {
-                "Jack In"
+                t_str("devinfo-jack-in")
             } else {
-                "No Jack"
+                t_str("devinfo-no-jack")
             };
             let mic = if snap.mic_muted_hw {
-                "Mic Muted"
+                t_str("devinfo-mic-muted")
             } else if snap.mic_connected {
-                "Mic Ready"
+                t_str("devinfo-mic-ready")
             } else {
-                "Internal Mic"
+                t_str("devinfo-mic-internal")
             };
             format!("{hp} · {mic}")
         };
@@ -112,9 +113,9 @@ impl DsMasterView {
             "Model: {model_str}\nVID:PID: {vid_pid_str}\nMAC: {mac_str}\nTransport: {transport_str}\nFirmware: {fw_str}\nBuild Date: {fw_date_str}\nHardware: {hw_str}\nBattery: {batt_str}\nPolling: {poll_str}\nConnected: {conn_dur}\nIdle: {idle_dur}\nAudio: {audio_str}"
         );
 
-        let info_card = SpSection::new("Hardware diagnostics")
+        let info_card = SpSection::new(t("devinfo-hw-card"))
             .action(
-                SpButton::new("di-copy-btn", "Copy info")
+                SpButton::new("di-copy-btn", t("devinfo-copy-info"))
                     .secondary()
                     .small()
                     .on_click({
@@ -123,7 +124,7 @@ impl DsMasterView {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
                             let _ = view.update(cx, |this, cx| {
                                 this.set_status_notice(
-                                    "Device info copied to clipboard",
+                                    t("devinfo-copied-notice"),
                                     Some(NOTICE_TTL),
                                 );
                                 cx.notify();
@@ -136,29 +137,29 @@ impl DsMasterView {
                     .flex()
                     .flex_wrap()
                     .gap_3()
-                    .child(info_kv_tile("Controller Model", model_str, &theme))
-                    .child(info_kv_tile("VID : PID", vid_pid_str, &theme))
-                    .child(info_kv_tile("MAC Address", mac_str, &theme))
-                    .child(info_kv_tile("Transport", transport_str, &theme))
-                    .child(info_kv_tile("Firmware Version", fw_str, &theme))
-                    .child(info_kv_tile("Firmware Build", fw_date_str, &theme))
-                    .child(info_kv_tile("Hardware Version", hw_str, &theme))
-                    .child(info_kv_tile("Battery", batt_str, &theme))
-                    .child(info_kv_tile("Polling Rate", poll_str, &theme))
-                    .child(info_kv_tile("Connection Time", conn_dur, &theme))
-                    .child(info_kv_tile("Idle Time", idle_dur, &theme))
-                    .child(info_kv_tile("Audio / Mic", audio_str, &theme)),
+                    .child(info_kv_tile(t("devinfo-kv-model"), model_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-vidpid"), vid_pid_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-mac"), mac_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-transport"), transport_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-firmware"), fw_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-fw-build"), fw_date_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-hardware"), hw_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-battery"), batt_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-polling"), poll_str, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-conn-time"), conn_dur, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-idle-time"), idle_dur, &theme))
+                    .child(info_kv_tile(t("devinfo-kv-audio-mic"), audio_str, &theme)),
             );
 
         let caps = [
-            "Adaptive Triggers",
-            "Haptic Feedback",
-            "Lightbar RGB",
-            "Player Indicator LEDs",
-            "Mic Mute LED",
-            "Touchpad",
-            "Motion IMU",
-            "Dual Rumble Motors",
+            "devinfo-cap-triggers",
+            "devinfo-cap-haptics",
+            "devinfo-cap-lightbar",
+            "devinfo-cap-player-leds",
+            "devinfo-cap-mic-led",
+            "devinfo-cap-touchpad",
+            "devinfo-cap-imu",
+            "devinfo-cap-rumble",
         ];
         let cap_tone = if connected {
             StatusTone::Positive
@@ -167,7 +168,7 @@ impl DsMasterView {
         };
         let mut caps_grid = div().flex().flex_wrap().gap_x_5().gap_y_3();
         for cap in caps {
-            caps_grid = caps_grid.child(SpStatusLight::new(cap, cap_tone));
+            caps_grid = caps_grid.child(SpStatusLight::new(t(cap), cap_tone));
         }
 
         let bt_idle_mins = self.config.bt_idle_disconnect_mins;
@@ -178,7 +179,7 @@ impl DsMasterView {
 
         let bt_controls = div().flex().items_center().when_some(selected_bt_mac, |d, mac| {
             d.child(
-                SpButton::new("di-bt-disc-now", "Disconnect Bluetooth")
+                SpButton::new("di-bt-disc-now", t("devinfo-bt-disconnect-btn"))
                     .negative()
                     .small()
                     .on_click({
@@ -188,11 +189,14 @@ impl DsMasterView {
                                 if let Some(engine) = &this.engine {
                                     match engine.disconnect_bluetooth_mac(mac) {
                                         Ok(()) => this.set_status_notice(
-                                            "Bluetooth controller disconnected",
+                                            t("devinfo-bt-disconnected-notice"),
                                             Some(NOTICE_TTL),
                                         ),
                                         Err(e) => this.set_status_notice(
-                                            format!("Bluetooth disconnect failed: {e}"),
+                                            t_args_str(
+                                                "devinfo-bt-disconnect-failed",
+                                                &[("err", e.to_string().into())],
+                                            ),
                                             Some(NOTICE_ERROR_TTL),
                                         ),
                                     }
@@ -204,18 +208,18 @@ impl DsMasterView {
             )
         });
 
-        let bt_power_card = SpSection::new("Bluetooth power")
+        let bt_power_card = SpSection::new(t("devinfo-bt-power-card"))
             .child(
-                SpSettingRow::new("Bluetooth auto-disconnect", bt_controls)
-                    .description("Drop Bluetooth after inactivity so the controller powers off"),
+                SpSettingRow::new(t("devinfo-bt-auto-disconnect"), bt_controls)
+                    .description(t("devinfo-bt-auto-disconnect-desc")),
             )
             .child(self.render_sp_slider(
                 "di-bt-idle-slider",
-                "Inactivity timeout",
+                t("devinfo-inactivity-timeout"),
                 if bt_idle_mins == 0 {
-                    "Off".to_owned()
+                    t_str("state-off")
                 } else {
-                    format!("{bt_idle_mins} min")
+                    t_args_str("devinfo-timeout-mins", &[("mins", bt_idle_mins.into())])
                 },
                 f32::from(bt_idle_mins.min(BT_IDLE_MAX_MINS)) / f32::from(BT_IDLE_MAX_MINS),
                 1.0 / f32::from(BT_IDLE_MAX_MINS),
@@ -225,15 +229,15 @@ impl DsMasterView {
                 cx,
             ));
 
-        let caps_card = SpSection::new("Supported device features").child(caps_grid);
+        let caps_card = SpSection::new(t("devinfo-caps-card")).child(caps_grid);
 
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(page_header(
-                "Device info",
-                "Live DualSense firmware, hardware identifiers, and capability status",
+                t("devinfo-title"),
+                t("devinfo-subtitle"),
                 &theme,
             ))
             .child(self.card_enter(info_card, 0, cx))

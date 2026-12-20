@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::engine::profiles_store::ControllerAppearance;
+use crate::i18n::{t_args_str, t_str};
 use crate::protocol::{BatteryStatus, Transport};
 use crate::ui::theme::Theme;
 
@@ -267,7 +268,7 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
 
     let (pill_stroke, pill_stroke_opacity, text_block, battery_block) = match payload.kind {
         ToastKind::Connected => {
-            let title = format!("{model_name} Connected");
+            let title = t_args_str("toast-connected", &[("model", model_name.into())]);
             let charging = matches!(payload.battery_status, BatteryStatus::Charging);
             let pct = payload.battery_percent.unwrap_or(0).min(100);
             let fill_color = if charging {
@@ -320,7 +321,7 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
             (neutral_border, neutral_border_op, text_svg, batt_svg)
         }
         ToastKind::Disconnected => {
-            let title = format!("{model_name} Disconnected");
+            let title = t_args_str("toast-disconnected", &[("model", model_name.into())]);
             let text_svg = format!(
                 r##"
             <text x="118" y="54" font-family="Source Sans 3" font-weight="600" font-size="17" fill="{title_col}">{title}</text>
@@ -329,7 +330,8 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
             (neutral_border, neutral_border_op, text_svg, String::new())
         }
         ToastKind::LowBattery => {
-            let title = format!("{model_name} Low Battery");
+            let title = t_args_str("toast-low-battery", &[("model", model_name.into())]);
+            let sub = t_str("toast-low-battery-sub");
             let pct = payload.battery_percent.unwrap_or(0).min(100);
             let fill_w = if pct == 0 {
                 0.0
@@ -346,7 +348,7 @@ fn build_banner_svg(payload: &ToastPayload) -> String {
             let text_svg = format!(
                 r##"
             <text x="118" y="43" font-family="Source Sans 3" font-weight="600" font-size="16" fill="{title_col}">{title}</text>
-            <text x="118" y="63" font-family="Source Sans 3" font-weight="500" font-size="12.5" fill="{low_sub_col}">Connect USB to charge</text>
+            <text x="118" y="63" font-family="Source Sans 3" font-weight="500" font-size="12.5" fill="{low_sub_col}">{sub}</text>
             "##
             );
             let batt_svg = format!(

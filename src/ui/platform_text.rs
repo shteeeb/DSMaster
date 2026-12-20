@@ -1,379 +1,289 @@
-//! Platform-specific UI wording: every user-visible string that names an OS component
-//! (drivers, sound system, autostart) lives here so render code needs no `#[cfg]`s.
-//! Windows strings are the original ones, verbatim. Linux and macOS strings use plain
-//! language suited to each platform.
+//! Platform-specific UI wording backed by Project Fluent `$os` selectors.
 //!
-//! All variants are always compiled (selected with `cfg!`), so a string cannot be added for
-//! one platform only.
+//! Every user-visible string that names an OS component (drivers, sound system, autostart)
+//! resolves through `crate::i18n::t_os*` so render code needs no `#[cfg]`s and updates live
+//! when the user switches languages.
+
+use gpui::SharedString;
 
 use crate::emu::EmulationMode;
+use crate::i18n::{t, t_os, t_os_args_str, t_os_str};
 
-/// Declares `pub const NAME: &str` items with Windows, Linux, and macOS variants.
-macro_rules! platform_strings {
-    ($( $(#[$meta:meta])* $name:ident { windows: $win:expr, linux: $linux:expr, macos: $mac:expr $(,)? } )*) => {
-        $(
-            $(#[$meta])*
-            pub const $name: &str = if cfg!(windows) {
-                $win
-            } else if cfg!(target_os = "macos") {
-                $mac
-            } else {
-                $linux
-            };
-        )*
+/// Non-translatable OS keycap labels and config path fallbacks.
+pub const QUICK_KEY_LEFT_META: &str = if cfg!(windows) {
+    "Win"
+} else if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Super"
+};
 
-        /// Every string triple, for tests: `(name, windows, linux, macos)`.
-        #[cfg(test)]
-        pub const ALL: &[(&str, &str, &str, &str)] =
-            &[$((stringify!($name), $win, $linux, $mac)),*];
-    };
-}
+pub const QUICK_KEY_RIGHT_META: &str = if cfg!(windows) {
+    "RWin"
+} else if cfg!(target_os = "macos") {
+    "RCmd"
+} else {
+    "RSuper"
+};
 
-platform_strings! {
-    // ---- Virtual controller backends -------------------------------------------------
-    VDS_MISSING_NOTICE {
-        windows: "usbip-win2 not detected — install vadimgrn/usbip-win2 for Virtual DualSense",
-        linux: "To emulate a DualShock 4 or DualSense, set up Virtual DualSense in Settings → System permissions",
-        macos: "Virtual DualSense emulation is unavailable on macOS — use Passthrough mode",
-    }
-    VIGEM_MISSING_NOTICE {
-        windows: "ViGEmBus not detected — install Nefarius ViGEmBus",
-        linux: "To emulate an Xbox 360 controller, set up Virtual controllers in Settings → System permissions",
-        macos: "Virtual controller emulation is unavailable on macOS — use Passthrough mode",
-    }
-    VDS_TOOLTIP_READY {
-        windows: "Emulate a virtual USB DualSense via usbip-win2",
-        linux: "Emulate a virtual DualSense",
-        macos: "Emulate a virtual DualSense",
-    }
-    VDS_TOOLTIP_MISSING {
-        windows: "Requires user-installed usbip-win2 driver (vadimgrn/usbip-win2)",
-        linux: "Needs permission setup — see Settings → System permissions",
-        macos: "Unavailable on macOS — use Passthrough mode",
-    }
-
-    // ---- Cloak ----------------------------------------------------------------------
-    CLOAK_UNAVAILABLE_NOTICE {
-        windows: "HidHide driver is not installed",
-        linux: "Hiding the controller needs permission setup — open Settings → System permissions",
-        macos: "Hiding the physical controller is not supported on macOS",
-    }
-    CLOAK_ERROR_PREFIX {
-        windows: "HidHide error",
-        linux: "Could not hide the controller",
-        macos: "Could not hide the controller",
-    }
-    CLOAK_TOOLTIP_ON {
-        windows: "Physical DualSense hidden via HidHide — click to uncloak",
-        linux: "Physical DualSense hidden from games and apps — click to uncloak",
-        macos: "Physical DualSense hidden from games and apps — click to uncloak",
-    }
-    CLOAK_TOOLTIP_OFF {
-        windows: "Hide physical DualSense via HidHide to prevent double input",
-        linux: "Hide the physical DualSense from games to prevent double input",
-        macos: "Hiding the physical DualSense is not supported on macOS",
-    }
-
-    // ---- Audio page -----------------------------------------------------------------
-    AUDIO_DEVICE_CARD_TITLE {
-        windows: "Windows audio device (Speaker & Mic)",
-        linux: "System audio device (PipeWire / PulseAudio)",
-        macos: "System audio device (CoreAudio)",
-    }
-    AUDIO_DEVICE_REQUIREMENT {
-        windows: "usbip-win2 driver is required to register virtual Windows audio endpoints.",
-        linux: "Device permissions are required to create the DualSense audio devices.",
-        macos: "Virtual system audio endpoints are not supported on macOS without a CoreAudio HAL plug-in.",
-    }
-    USB_MIC_NOTE {
-        windows: "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in Windows Sound settings or your app. The meter above shows the Bluetooth microphone.",
-        linux: "To use the controller's microphone over USB, select \"DualSense Wireless Controller\" as the input device in your sound settings or app.",
-        macos: "To use the controller's microphone over USB, select \"DualSense Wireless Controller\" as the input device in System Settings → Sound or your app.",
-    }
-    OPEN_DRIVER_SETTINGS {
-        windows: "Open driver settings",
-        linux: "Open permission settings",
-        macos: "Open permission settings",
-    }
-    AUDIO_CLOAK_WARNING {
-        windows: "Enable HidHide cloaking (with a virtual controller) to activate the Bluetooth microphone without triggering Steam ghost inputs.",
-        linux: "Enable cloaking (with a virtual controller) to activate the Bluetooth microphone without duplicate game input. Steam Input may still see the controller.",
-        macos: "Connect over USB to use the DualSense microphone directly in macOS Sound settings.",
-    }
-    AUDIO_SPEAKER_DESC {
-        windows: "Registers Speakers endpoint in Windows Sound",
-        linux: "Creates a DualSense speaker output in PipeWire / PulseAudio",
-        macos: "Virtual speaker endpoint (requires a CoreAudio HAL plug-in on macOS)",
-    }
-    AUDIO_MIC_DESC {
-        windows: "Registers Microphone endpoint in Windows Sound",
-        linux: "Creates a DualSense microphone input in PipeWire / PulseAudio",
-        macos: "Virtual microphone endpoint (requires a CoreAudio HAL plug-in on macOS)",
-    }
-
-    // ---- Mic button → system microphone ---------------------------------------------
-    SYS_MIC_BADGE {
-        windows: "Win Mic",
-        linux: "Sys Mic",
-        macos: "Mac Mic",
-    }
-    SYS_MIC_TOGGLE_TITLE {
-        windows: "Mic button controls Windows mic",
-        linux: "Mic button controls system mic",
-        macos: "Mic button controls system mic",
-    }
-    SYS_MIC_TOGGLE_DESC {
-        windows: "Toggle default Windows microphone mute & sync the orange Mic LED (disables custom Mic Mute remap)",
-        linux: "Toggle the default PipeWire / PulseAudio microphone mute & sync the orange Mic LED (disables custom Mic Mute remap)",
-        macos: "Toggle the default macOS CoreAudio microphone mute & sync the orange Mic LED (disables custom Mic Mute remap)",
-    }
-    SYS_MIC_LOCKED_INFO {
-        windows: "Mic Mute is currently controlling your Windows microphone — turn off \"Mic button controls Windows mic\" above to customize its remap or hotkey",
-        linux: "Mic Mute is currently controlling your system microphone — turn off \"Mic button controls system mic\" above to customize its remap or hotkey",
-        macos: "Mic Mute is currently controlling your system microphone — turn off \"Mic button controls system mic\" above to customize its remap or hotkey",
-    }
-
-    // ---- Hotkeys --------------------------------------------------------------------
-    QUICK_KEY_LEFT_META {
-        windows: "Win",
-        linux: "Super",
-        macos: "Cmd",
-    }
-    QUICK_KEY_RIGHT_META {
-        windows: "RWin",
-        linux: "RSuper",
-        macos: "RCmd",
-    }
-    HOTKEY_RECORD_PROMPT {
-        windows: "Press any key… (Esc cancels)",
-        linux: "Press any key in this window… (Esc cancels)",
-        macos: "Press any key in this window… (Esc cancels)",
-    }
-    MACRO_STEP_RECORD_PROMPT {
-        windows: "Press step key… (Esc cancels)",
-        linux: "Press step key in this window… (Esc cancels)",
-        macos: "Press step key in this window… (Esc cancels)",
-    }
-
-    // ---- Settings: startup & tray ---------------------------------------------------
-    SEPARATE_BATTERY_TRAY_DESC {
-        windows: "Show the live battery as a separate tray icon only while a controller is connected (pin it once to auto-hide when disconnected)",
-        linux: "Show the live battery as a separate tray icon only while a controller is connected",
-        macos: "Show the live battery as a separate menu bar icon only while a controller is connected",
-    }
-    RUN_AT_STARTUP_TITLE {
-        windows: "Launch at Windows startup",
-        linux: "Launch at login",
-        macos: "Launch at login",
-    }
-    RUN_AT_STARTUP_DESC {
-        windows: "Start DSMaster automatically when signing in to Windows",
-        linux: "Start DSMaster automatically when you log in",
-        macos: "Start DSMaster automatically when you log in to macOS",
-    }
-    RUN_AT_STARTUP_ERROR_PREFIX {
-        windows: "Startup registry error",
-        linux: "Autostart error",
-        macos: "Login item error",
-    }
-
-    // ---- Settings: drivers / permissions --------------------------------------------
-    DRIVERS_CARD_TITLE {
-        windows: "System drivers",
-        linux: "System permissions",
-        macos: "System permissions",
-    }
-    SETTINGS_SUBTITLE {
-        windows: "Application startup, notifications, integrations, system drivers, and local configuration",
-        linux: "Application startup, notifications, integrations, system permissions, and local configuration",
-        macos: "Application startup, notifications, integrations, system permissions, and local configuration",
-    }
-    VIGEM_ROW_TITLE {
-        windows: "ViGEmBus",
-        linux: "Virtual controllers",
-        macos: "Accessibility",
-    }
-    VIGEM_ROW_DESC {
-        windows: "Emulates virtual Xbox 360 and DualShock 4 controllers",
-        linux: "Lets DSMaster emulate an Xbox 360 controller, mouse and keyboard",
-        macos: "Required for mouse, keyboard, and media-key injection from controller remaps",
-    }
-    HIDHIDE_ROW_TITLE {
-        windows: "HidHide",
-        linux: "Controller access",
-        macos: "Input Monitoring",
-    }
-    HIDHIDE_ROW_DESC {
-        windows: if cfg!(target_arch = "aarch64") {
-            "Cloaks the physical DualSense to prevent double input · manual ARM64 install (opens guide)"
-        } else {
-            "Cloaks the physical DualSense to prevent double input"
-        },
-        linux: "Lets DSMaster read the DualSense and hide it from games to prevent double input",
-        macos: "Required to read DualSense input reports over USB and Bluetooth",
-    }
-    VDS_ROW_TITLE {
-        windows: "usbip-win2",
-        linux: "Virtual DualSense",
-        macos: "Virtual controllers & cloaking",
-    }
-    VDS_ROW_DESC {
-        windows: "Virtual USB host for DualSense emulation · use Passthrough for strict anti-cheat",
-        linux: "Lets DSMaster emulate a DualShock 4 or DualSense · use Passthrough for strict anti-cheat",
-        macos: "Virtual Xbox 360 / DS4 / DualSense emulation and cloaking are unavailable on macOS — use native Passthrough mode",
-    }
-    DRIVER_INSTALL_BUTTON {
-        windows: "Install",
-        linux: "Set up permissions",
-        macos: "Open System Settings",
-    }
-    DRIVER_STATUS_OK {
-        windows: "Installed",
-        linux: "Ready",
-        macos: "Granted",
-    }
-    DRIVER_STATUS_MISSING {
-        windows: "Missing",
-        linux: "No access",
-        macos: "Not granted",
-    }
-    DRIVER_PHASE_DOWNLOADING {
-        windows: "Downloading…",
-        linux: "Preparing…",
-        macos: "Opening…",
-    }
-    DRIVER_PHASE_RUNNING {
-        windows: "Installing…",
-        linux: "Authorizing…",
-        macos: "Opening…",
-    }
-    DRIVERS_MISSING_HINT {
-        windows: "Click Install on any missing driver to run its official installer",
-        linux: "Click Set up permissions to give DSMaster access to your controller (asks for your password once)",
-        macos: "Click Open System Settings to grant Input Monitoring and Accessibility permissions",
-    }
-    DRIVERS_REFRESHED_NOTICE {
-        windows: "Driver status refreshed",
-        linux: "Permission status refreshed",
-        macos: "Permission status refreshed",
-    }
-
-    // ---- Settings: notifications / config -------------------------------------------
-    CUSTOM_POPUP_DESC {
-        windows: "Use the modern controller overlay popup instead of default Windows notifications",
-        linux: "Use the modern controller overlay popup instead of standard desktop notifications",
-        macos: "Show controller status notifications with optional chime",
-    }
-    CONFIG_PATH_FALLBACK {
-        windows: "%APPDATA%\\DSMaster\\profiles.toml",
-        linux: "~/.config/DSMaster/profiles.toml",
-        macos: "~/Library/Application Support/DSMaster/profiles.toml",
-    }
-}
+pub const CONFIG_PATH_FALLBACK: &str = if cfg!(windows) {
+    "%APPDATA%\\DSMaster\\profiles.toml"
+} else if cfg!(target_os = "macos") {
+    "~/Library/Application Support/DSMaster/profiles.toml"
+} else {
+    "~/.config/DSMaster/profiles.toml"
+};
 
 /// Whether the virtual speaker / microphone devices depend on the Virtual DualSense
 /// backend. On Windows they are USB audio interfaces of the usbip-win2 virtual DualSense;
 /// on Linux they are plain PipeWire / PulseAudio devices with no driver prerequisite.
 pub const VIRTUAL_AUDIO_REQUIRES_VDS: bool = cfg!(windows);
 
+// ---- Virtual controller backends -------------------------------------------------
+pub fn vds_missing_notice() -> SharedString {
+    t_os("platform-vds-missing-notice")
+}
+pub fn vigem_missing_notice() -> SharedString {
+    t_os("platform-vigem-missing-notice")
+}
+pub fn vds_tooltip_ready() -> SharedString {
+    t_os("platform-vds-tooltip-ready")
+}
+pub fn vds_tooltip_missing() -> SharedString {
+    t_os("platform-vds-tooltip-missing")
+}
+
+// ---- Cloak ----------------------------------------------------------------------
+pub fn cloak_unavailable_notice() -> SharedString {
+    t_os("platform-cloak-unavailable-notice")
+}
+pub fn cloak_error_prefix() -> String {
+    t_os_str("platform-cloak-error-prefix")
+}
+pub fn cloak_tooltip_on() -> SharedString {
+    t_os("platform-cloak-tooltip-on")
+}
+pub fn cloak_tooltip_off() -> SharedString {
+    t_os("platform-cloak-tooltip-off")
+}
+
+// ---- Audio page -----------------------------------------------------------------
+pub fn audio_device_card_title() -> SharedString {
+    t_os("platform-audio-device-card-title")
+}
+pub fn audio_device_requirement() -> SharedString {
+    t_os("platform-audio-device-requirement")
+}
+pub fn usb_mic_note() -> SharedString {
+    t_os("platform-usb-mic-note")
+}
+pub fn open_driver_settings() -> SharedString {
+    t_os("platform-open-driver-settings")
+}
+pub fn audio_cloak_warning() -> SharedString {
+    t_os("platform-audio-cloak-warning")
+}
+pub fn audio_speaker_desc() -> SharedString {
+    t_os("platform-audio-speaker-desc")
+}
+pub fn audio_mic_desc() -> SharedString {
+    t_os("platform-audio-mic-desc")
+}
+
+// ---- Mic button → system microphone ---------------------------------------------
+pub fn sys_mic_badge() -> String {
+    t_os_str("platform-sys-mic-badge")
+}
+pub fn sys_mic_toggle_title() -> SharedString {
+    t_os("platform-sys-mic-toggle-title")
+}
+pub fn sys_mic_toggle_desc() -> SharedString {
+    t_os("platform-sys-mic-toggle-desc")
+}
+pub fn sys_mic_locked_info() -> SharedString {
+    t_os("platform-sys-mic-locked-info")
+}
+
+// ---- Hotkeys --------------------------------------------------------------------
+pub fn hotkey_record_prompt() -> SharedString {
+    t_os("platform-hotkey-record-prompt")
+}
+pub fn macro_step_record_prompt() -> SharedString {
+    t_os("platform-macro-step-record-prompt")
+}
+
+// ---- Settings: startup & tray ---------------------------------------------------
+pub fn separate_battery_tray_desc() -> SharedString {
+    t_os("platform-separate-battery-tray-desc")
+}
+pub fn run_at_startup_title() -> SharedString {
+    t_os("platform-run-at-startup-title")
+}
+pub fn run_at_startup_desc() -> SharedString {
+    t_os("platform-run-at-startup-desc")
+}
+pub fn run_at_startup_error_prefix() -> String {
+    t_os_str("platform-run-at-startup-error-prefix")
+}
+
+// ---- Settings: drivers / permissions --------------------------------------------
+pub fn drivers_card_title() -> SharedString {
+    t_os("platform-drivers-card-title")
+}
+pub fn settings_subtitle() -> SharedString {
+    t_os("platform-settings-subtitle")
+}
+pub fn vigem_row_title() -> SharedString {
+    t_os("platform-vigem-row-title")
+}
+pub fn vigem_row_desc() -> SharedString {
+    t_os("platform-vigem-row-desc")
+}
+pub fn hidhide_row_title() -> SharedString {
+    t_os("platform-hidhide-row-title")
+}
+pub fn hidhide_row_desc() -> SharedString {
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        t("platform-hidhide-row-desc-arm64")
+    } else {
+        t_os("platform-hidhide-row-desc")
+    }
+}
+pub fn vds_row_title() -> SharedString {
+    t_os("platform-vds-row-title")
+}
+pub fn vds_row_desc() -> SharedString {
+    t_os("platform-vds-row-desc")
+}
+pub fn driver_install_button() -> SharedString {
+    t_os("platform-driver-install-button")
+}
+pub fn driver_status_ok() -> SharedString {
+    t_os("platform-driver-status-ok")
+}
+pub fn driver_status_missing() -> SharedString {
+    t_os("platform-driver-status-missing")
+}
+pub fn driver_phase_downloading() -> SharedString {
+    t_os("platform-driver-phase-downloading")
+}
+pub fn driver_phase_running() -> SharedString {
+    t_os("platform-driver-phase-running")
+}
+pub fn drivers_missing_hint() -> SharedString {
+    t_os("platform-drivers-missing-hint")
+}
+pub fn drivers_refreshed_notice() -> SharedString {
+    t_os("platform-drivers-refreshed-notice")
+}
+
+// ---- Settings: notifications / config -------------------------------------------
+pub fn custom_popup_desc() -> SharedString {
+    t_os("platform-custom-popup-desc")
+}
+
 /// Windows uses ViGEmBus for DualShock 4. Linux creates it through the same device as DualSense.
 pub fn missing_emulation_notice(
     mode: EmulationMode,
     xbox_available: bool,
     dualsense_available: bool,
-) -> Option<&'static str> {
+) -> Option<SharedString> {
     let (available, notice) = match mode {
         EmulationMode::None => return None,
-        EmulationMode::DualSense => (dualsense_available, VDS_MISSING_NOTICE),
+        EmulationMode::DualSense => (dualsense_available, vds_missing_notice()),
         EmulationMode::DualShock4 if cfg!(target_os = "linux") => {
-            (dualsense_available, VDS_MISSING_NOTICE)
+            (dualsense_available, vds_missing_notice())
         }
         EmulationMode::Xbox360 | EmulationMode::DualShock4 => {
-            (xbox_available, VIGEM_MISSING_NOTICE)
+            (xbox_available, vigem_missing_notice())
         }
     };
     (!available).then_some(notice)
 }
 
 pub fn driver_install_started(name: &str) -> String {
-    if cfg!(windows) {
-        format!("Downloading {name} installer...")
-    } else if cfg!(target_os = "macos") {
-        "Opening System Settings...".to_owned()
-    } else {
-        "Preparing device permission setup...".to_owned()
-    }
+    t_os_args_str("platform-driver-install-started", &[("name", name.into())])
 }
 
 pub fn driver_install_running(name: &str) -> String {
-    if cfg!(windows) {
-        format!("Running {name} installer...")
-    } else if cfg!(target_os = "macos") {
-        "Opening Privacy & Security in System Settings...".to_owned()
-    } else {
-        "Waiting for your password...".to_owned()
-    }
+    t_os_args_str("platform-driver-install-running", &[("name", name.into())])
 }
 
 pub fn driver_installed_restart(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name} installed — restart DSMaster to enable Xbox 360 / DS4")
-    } else {
-        driver_installed(name)
-    }
+    t_os_args_str("platform-driver-installed-restart", &[("name", name.into())])
 }
 
 pub fn driver_installed(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name} installed")
-    } else if cfg!(target_os = "macos") {
-        "System Settings opened. Grant permission and restart DSMaster if prompted.".to_owned()
-    } else {
-        "Permissions are ready. Reconnect your controller to apply them.".to_owned()
-    }
+    t_os_args_str("platform-driver-installed", &[("name", name.into())])
 }
 
 pub fn driver_install_incomplete(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name} installer closed — click Recheck or reboot if prompted")
-    } else if cfg!(target_os = "macos") {
-        "System Settings opened — grant Input Monitoring / Accessibility for DSMaster".to_owned()
-    } else {
-        "Setup finished, but access is not active yet — reconnect the controller (or log out and back in), then click Recheck".to_owned()
-    }
+    t_os_args_str("platform-driver-install-incomplete", &[("name", name.into())])
 }
 
 pub fn driver_install_failed(name: &str, err: &str) -> String {
-    if cfg!(windows) {
-        format!("{name} install failed: {err}")
-    } else {
-        format!("Permission setup failed: {err}")
-    }
+    t_os_args_str(
+        "platform-driver-install-failed",
+        &[("name", name.into()), ("err", err.into())],
+    )
 }
 
 pub fn driver_footer_downloading(name: &str) -> String {
-    if cfg!(windows) {
-        format!("Downloading official {name} installer...")
-    } else if cfg!(target_os = "macos") {
-        "Opening System Settings...".to_owned()
-    } else {
-        "Preparing permission setup...".to_owned()
-    }
+    t_os_args_str("platform-driver-footer-downloading", &[("name", name.into())])
 }
 
 pub fn driver_footer_running(name: &str) -> String {
-    if cfg!(windows) {
-        format!("Complete the {name} installer window to continue")
-    } else if cfg!(target_os = "macos") {
-        "Enable DSMaster in System Settings → Privacy & Security".to_owned()
-    } else {
-        "Enter your password in the prompt to finish setup".to_owned()
-    }
+    t_os_args_str("platform-driver-footer-running", &[("name", name.into())])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::format_en_for_os;
+
+    const ALL_KEYS: &[&str] = &[
+        "platform-vds-missing-notice",
+        "platform-vigem-missing-notice",
+        "platform-vds-tooltip-ready",
+        "platform-vds-tooltip-missing",
+        "platform-cloak-unavailable-notice",
+        "platform-cloak-error-prefix",
+        "platform-cloak-tooltip-on",
+        "platform-cloak-tooltip-off",
+        "platform-audio-device-card-title",
+        "platform-audio-device-requirement",
+        "platform-usb-mic-note",
+        "platform-open-driver-settings",
+        "platform-audio-cloak-warning",
+        "platform-audio-speaker-desc",
+        "platform-audio-mic-desc",
+        "platform-sys-mic-badge",
+        "platform-sys-mic-toggle-title",
+        "platform-sys-mic-toggle-desc",
+        "platform-sys-mic-locked-info",
+        "platform-hotkey-record-prompt",
+        "platform-macro-step-record-prompt",
+        "platform-separate-battery-tray-desc",
+        "platform-run-at-startup-title",
+        "platform-run-at-startup-desc",
+        "platform-run-at-startup-error-prefix",
+        "platform-drivers-card-title",
+        "platform-settings-subtitle",
+        "platform-vigem-row-title",
+        "platform-vigem-row-desc",
+        "platform-hidhide-row-title",
+        "platform-hidhide-row-desc",
+        "platform-vds-row-title",
+        "platform-vds-row-desc",
+        "platform-driver-install-button",
+        "platform-driver-status-ok",
+        "platform-driver-status-missing",
+        "platform-driver-phase-downloading",
+        "platform-driver-phase-running",
+        "platform-drivers-missing-hint",
+        "platform-drivers-refreshed-notice",
+        "platform-custom-popup-desc",
+    ];
 
     fn check_linux_text(label: &str, message: &str) {
         const FORBIDDEN: &[&str] = &[
@@ -432,10 +342,13 @@ mod tests {
 
     #[test]
     fn platform_strings_have_all_variants_and_plain_language() {
-        for &(label, windows, linux, macos) in ALL {
-            assert!(!windows.is_empty(), "{label} has an empty Windows string");
-            check_linux_text(label, linux);
-            check_macos_text(label, macos);
+        for &key in ALL_KEYS {
+            let win = format_en_for_os(key, "windows", &[]);
+            let linux = format_en_for_os(key, "linux", &[]);
+            let macos = format_en_for_os(key, "macos", &[]);
+            assert!(!win.is_empty(), "{key} has an empty Windows string");
+            check_linux_text(key, &linux);
+            check_macos_text(key, &macos);
         }
     }
 
@@ -450,14 +363,14 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 missing_emulation_notice(DualShock4, true, false),
-                Some(VDS_MISSING_NOTICE)
+                Some(vds_missing_notice())
             );
             assert!(missing_emulation_notice(DualShock4, false, true).is_none());
         } else {
             assert!(missing_emulation_notice(DualShock4, true, false).is_none());
             assert_eq!(
                 missing_emulation_notice(DualShock4, false, true),
-                Some(VIGEM_MISSING_NOTICE)
+                Some(vigem_missing_notice())
             );
         }
     }
@@ -467,14 +380,18 @@ mod tests {
     fn permission_messages_use_plain_language() {
         let name = "Virtual controllers";
         for message in [
-            driver_install_started(name),
-            driver_install_running(name),
-            driver_installed_restart(name),
-            driver_installed(name),
-            driver_install_incomplete(name),
-            driver_install_failed(name, "denied"),
-            driver_footer_downloading(name),
-            driver_footer_running(name),
+            format_en_for_os("platform-driver-install-started", "linux", &[("name", name.into())]),
+            format_en_for_os("platform-driver-install-running", "linux", &[("name", name.into())]),
+            format_en_for_os("platform-driver-installed-restart", "linux", &[("name", name.into())]),
+            format_en_for_os("platform-driver-installed", "linux", &[("name", name.into())]),
+            format_en_for_os("platform-driver-install-incomplete", "linux", &[("name", name.into())]),
+            format_en_for_os(
+                "platform-driver-install-failed",
+                "linux",
+                &[("name", name.into()), ("err", "denied".into())],
+            ),
+            format_en_for_os("platform-driver-footer-downloading", "linux", &[("name", name.into())]),
+            format_en_for_os("platform-driver-footer-running", "linux", &[("name", name.into())]),
         ] {
             check_linux_text("permission message", &message);
         }
@@ -483,15 +400,15 @@ mod tests {
     #[test]
     fn selected_variant_matches_target() {
         if cfg!(target_os = "linux") {
-            assert_eq!(RUN_AT_STARTUP_TITLE, "Launch at login");
-            assert_eq!(VIGEM_ROW_TITLE, "Virtual controllers");
+            assert_eq!(format_en_for_os("platform-run-at-startup-title", "linux", &[]), "Launch at login");
+            assert_eq!(format_en_for_os("platform-vigem-row-title", "linux", &[]), "Virtual controllers");
             assert!(!VIRTUAL_AUDIO_REQUIRES_VDS);
         } else if cfg!(target_os = "macos") {
-            assert_eq!(RUN_AT_STARTUP_TITLE, "Launch at login");
+            assert_eq!(format_en_for_os("platform-run-at-startup-title", "macos", &[]), "Launch at login");
             assert_eq!(QUICK_KEY_LEFT_META, "Cmd");
             assert!(!VIRTUAL_AUDIO_REQUIRES_VDS);
         } else {
-            assert_eq!(RUN_AT_STARTUP_TITLE, "Launch at Windows startup");
+            assert_eq!(format_en_for_os("platform-run-at-startup-title", "windows", &[]), "Launch at Windows startup");
             assert!(VIRTUAL_AUDIO_REQUIRES_VDS);
         }
     }

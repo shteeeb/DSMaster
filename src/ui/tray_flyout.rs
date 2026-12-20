@@ -24,6 +24,7 @@ use super::theme::{FONT_MONO, FONT_SANS, Theme, color};
 use super::widgets::text_tooltip;
 use crate::emu::EmulationMode;
 use crate::engine::TelemetrySnapshot;
+use crate::i18n::{t, t_args_str};
 use crate::protocol::{BatteryStatus, Transport};
 use crate::tray::TrayAction;
 
@@ -41,10 +42,10 @@ const REOPEN_DEBOUNCE: Duration = Duration::from_millis(350);
 const PROFILE_MENU_MAX_H: f32 = 140.0;
 
 const MODES: [(EmulationMode, &str); 4] = [
-    (EmulationMode::None, "Off"),
-    (EmulationMode::Xbox360, "Xbox 360"),
-    (EmulationMode::DualShock4, "DS4"),
-    (EmulationMode::DualSense, "DualSense"),
+    (EmulationMode::None, "emu-off"),
+    (EmulationMode::Xbox360, "emu-xbox360"),
+    (EmulationMode::DualShock4, "emu-ds4-short"),
+    (EmulationMode::DualSense, "emu-dualsense"),
 ];
 
 /// Pure geometry calculation for Wayland layer-shell popup placement given the SNI click
@@ -312,7 +313,7 @@ impl TrayFlyout {
 
         if pinned {
             let tx_unpin = tx.clone();
-            picker = picker.footer_action("Use active profile", move |_, _| {
+            picker = picker.footer_action(t("flyout-use-active-profile"), move |_, _| {
                 let _ = tx_unpin.try_send(TrayAction::SetControllerProfile {
                     mac,
                     profile: None,
@@ -366,7 +367,7 @@ fn battery_glyph(pct: u8, charging: bool, theme: &Theme) -> Div {
 }
 
 /// A settings row: label on the left, control on the right.
-fn row(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
+fn row(label: impl Into<SharedString>, control: impl IntoElement, theme: &Theme) -> Div {
     div()
         .h(px(ROW_H))
         .flex()
@@ -377,7 +378,7 @@ fn row(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
             div()
                 .text_size(px(13.0))
                 .text_color(color(theme.text_secondary))
-                .child(label),
+                .child(label.into()),
         )
         .child(control)
 }
@@ -386,7 +387,7 @@ fn row(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
 /// `danger` items (Quit) are red, with a faint red hover.
 fn menu_item(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     danger: bool,
     theme: &Theme,
 ) -> gpui::Stateful<Div> {
@@ -406,15 +407,15 @@ fn menu_item(
         .text_color(color(fg))
         .cursor_pointer()
         .hover(move |s| s.bg(color(hover_bg)))
-        .child(label)
+        .child(label.into())
 }
 
-fn section_label(text: &'static str, theme: &Theme) -> Div {
+fn section_label(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(theme.text_muted))
-        .child(text)
+        .child(text.into())
 }
 
 /// A controller's name with its link and battery, then `control` (its profile select) or,
@@ -432,13 +433,13 @@ fn controller_row(
             .flex()
             .flex_col()
             .gap_1()
-            .child(SpStatusLight::new("No controller", StatusTone::Neutral))
+            .child(SpStatusLight::new(t("flyout-no-controller"), StatusTone::Neutral))
             .child(
                 div()
                     .pl(px(16.0))
                     .text_size(px(12.0))
                     .text_color(color(theme.text_secondary))
-                    .child("Connect over USB or Bluetooth"),
+                    .child(t("flyout-connect-hint")),
             );
     };
     let link = match snap.transport {
@@ -480,7 +481,7 @@ fn controller_row(
                         div()
                             .font_family(FONT_MONO)
                             .child(if charging {
-                                format!("{pct}%, charging")
+                                t_args_str("flyout-battery-charging", &[("percent", pct.into())])
                             } else {
                                 format!("{pct}%")
                             }),
@@ -510,7 +511,7 @@ fn controller_row(
                 .cursor_pointer()
                 .hover(move |s| s.bg(color(hover_bg)))
                 .on_click(move |_, _, _| disconnect_bluetooth(&tx, mac))
-                .child("Disconnect"),
+                .child(t("action-disconnect")),
         );
     }
     row
@@ -581,7 +582,7 @@ impl Render for TrayFlyout {
                                     s.bg(color(theme.danger_surface_hover))
                                         .border_color(color(theme.danger_border))
                                 })
-                                .tooltip(text_tooltip("Disconnect"))
+                                .tooltip(text_tooltip(t("action-disconnect")))
                                 .on_click(move |_, _, _| disconnect_bluetooth(&disc_tx, mac))
                                 .child(power_icon(14.0, theme.negative)),
                         )
@@ -599,7 +600,7 @@ impl Render for TrayFlyout {
         let mode_tx = tx.clone();
         let modes = SpSegmentedControl::new(
             "fly-output-modes",
-            MODES.iter().map(|(_, lbl)| *lbl).collect(),
+            MODES.iter().map(|(_, key)| t(key)).collect(),
         )
         .selected(selected_mode_idx)
         .w_full()
@@ -612,7 +613,7 @@ impl Render for TrayFlyout {
         // ── Profile: Spectrum picker opening upward over the output control.
         let shared_profile = (!multi).then(|| {
             let mac = controllers.first().map_or([0; 6], |s| s.mac_address);
-            row("Profile", select_for(0, mac, false), &theme)
+            row(t("flyout-profile-label"), select_for(0, mac, false), &theme)
         });
 
         let open_tx = tx.clone();
@@ -630,7 +631,7 @@ impl Render for TrayFlyout {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(section_label("OUTPUT", &theme))
+                    .child(section_label(t("flyout-output-section"), &theme))
                     .child(modes)
                     .children(shared_profile),
             )
@@ -639,7 +640,7 @@ impl Render for TrayFlyout {
                 div()
                     .p_1p5()
                     .child(
-                        menu_item("fly-open", "Open DSMaster", false, &theme).on_click(
+                        menu_item("fly-open", t("tray-open-app"), false, &theme).on_click(
                             move |_, window, cx| {
                                 let _ = open_tx.try_send(TrayAction::ShowWindow);
                                 if cx.has_global::<super::AppTrayHost>() {
@@ -650,7 +651,7 @@ impl Render for TrayFlyout {
                         ),
                     )
                     .child(
-                        menu_item("fly-quit", "Quit DSMaster", true, &theme).on_click(
+                        menu_item("fly-quit", t("tray-quit-app"), true, &theme).on_click(
                             move |_, _, _| {
                                 let _ = tx.try_send(TrayAction::Quit);
                             },

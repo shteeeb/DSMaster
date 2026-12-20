@@ -3,6 +3,7 @@ use std::rc::Rc;
 use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::engine::profile::{LightbarMode, MicMuteLedOverride};
+use crate::i18n::{t, t_args_str, t_str};
 use crate::protocol::LedBrightness;
 use crate::ui::spectrum::motion::{FAST_MS, enter_slide};
 use crate::ui::spectrum::{
@@ -147,7 +148,7 @@ impl DsMasterView {
                                 div()
                                     .text_xs()
                                     .text_color(color(theme.text_muted))
-                                    .child("Hue"),
+                                    .child(t("lighting-hue")),
                             )
                             .child(
                                 div()
@@ -168,18 +169,19 @@ impl DsMasterView {
                         div()
                             .text_xs()
                             .text_color(color(theme.text_muted))
-                            .child("Presets"),
+                            .child(t("lighting-presets")),
                     )
                     .child(swatch_row),
             );
 
         // Right studio column: active preview + copyable hex + RGB channel sliders + mode/brightness/speed
         let lb_status_text = if !profile.override_lightbar && !game_controlling_lb {
-            "Native / game default".to_owned()
+            t_str("lighting-native-default")
         } else if profile.override_lightbar && !custom_color_active {
-            format!("{} effect active", profile.lightbar_mode.label())
+            let mode_lbl = profile.lightbar_mode.label();
+            t_args_str("lighting-effect-active", &[("mode", mode_lbl.as_ref().into())])
         } else if active_hex == 0 {
-            "Lightbar off".to_owned()
+            t_str("lighting-lightbar-off")
         } else {
             format!(
                 "#{:02X}{:02X}{:02X}",
@@ -190,14 +192,17 @@ impl DsMasterView {
 
         let copy_hex_btn = SpActionButton::new("lp-copy-hex")
             .label(copy_hex_str.clone())
-            .tooltip(text_tooltip("Copy hex color to clipboard"))
+            .tooltip(text_tooltip(t("lighting-copy-hex-tip")))
             .on_click({
                 let view = view_weak.clone();
                 let hex_to_copy = copy_hex_str.clone();
                 move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(hex_to_copy.clone()));
                     let _ = view.update(cx, |this, cx| {
-                        this.set_status_notice(format!("Copied {hex_to_copy}"), Some(NOTICE_TTL));
+                        this.set_status_notice(
+                            t_args_str("lighting-copied-hex", &[("hex", hex_to_copy.as_str().into())]),
+                            Some(NOTICE_TTL),
+                        );
                         cx.notify();
                     });
                 }
@@ -238,7 +243,7 @@ impl DsMasterView {
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(theme.text_primary))
-                                    .child("Active output"),
+                                    .child(t("lighting-active-output")),
                             )
                             .child(
                                 div()
@@ -365,7 +370,7 @@ impl DsMasterView {
 
         let brightness_slider = self.render_sp_slider(
             "lp-brightness-slider",
-            "Brightness",
+            t("lighting-brightness"),
             format!("{}%", (profile.lightbar_brightness * 100.0).round() as u32),
             profile.lightbar_brightness,
             0.05,
@@ -402,7 +407,7 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Effect mode"),
+                            .child(t("overview-effect-mode")),
                     )
                     .child(mode_seg),
             )
@@ -445,7 +450,7 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Animation speed"),
+                            .child(t("lighting-anim-speed")),
                     )
                     .child(spd_seg),
                 "lp-speed-reveal",
@@ -464,7 +469,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(theme.text_muted))
-                        .child("Passthrough"),
+                        .child(t("emu-passthrough")),
                 )
             })
             .child(
@@ -482,7 +487,7 @@ impl DsMasterView {
                     }),
             );
 
-        let rgb_card = SpSection::new("Lightbar color")
+        let rgb_card = SpSection::new(t("lighting-card-title"))
             .action(lb_override_action)
             .child(
                 div()
@@ -518,9 +523,12 @@ impl DsMasterView {
                 );
             }
             let row_label = if label == "Off" {
-                "All off".to_owned()
+                t_str("lighting-leds-all-off")
             } else {
-                format!("Player {}", label.trim_start_matches('P'))
+                t_args_str(
+                    "lighting-leds-player",
+                    &[("num", label.trim_start_matches('P').into())],
+                )
             };
             led_rows = led_rows.child(
                 SpListRow::new(SharedString::from(format!("lp-led-{label}")), row_label)
@@ -608,21 +616,27 @@ impl DsMasterView {
                 }
             });
 
-        let idle_options: [(&str, u16); 4] = [("Off", 0), ("1m", 60), ("3m", 180), ("5m", 300)];
+        let idle_options: [(SharedString, u16); 4] = [
+            (t("state-off"), 0),
+            ("1m".into(), 60),
+            ("3m".into(), 180),
+            ("5m".into(), 300),
+        ];
         let idle_idx = idle_options
             .iter()
-            .position(|&(_, secs)| secs == profile.idle_dim_secs)
+            .position(|(_, secs)| *secs == profile.idle_dim_secs)
             .unwrap_or(0);
         let idle_seg = SpSegmentedControl::new(
             "lp-idle-seg",
-            idle_options.iter().map(|&(lbl, _)| lbl).collect(),
+            idle_options.iter().map(|(lbl, _)| lbl.clone()).collect(),
         )
         .selected(idle_idx)
         .w_full()
         .on_select({
             let view = view_weak.clone();
             move |idx, _, cx| {
-                if let Some(&(_, secs)) = idle_options.get(idx) {
+                if let Some((_, secs)) = idle_options.get(idx) {
+                    let secs = *secs;
                     let _ = view.update(cx, |this, cx| {
                         this.config.settings_mut_for(this.edit_mac()).idle_dim_secs = secs;
                         this.commit_config(cx);
@@ -631,12 +645,12 @@ impl DsMasterView {
             }
         });
 
-        let leds_card = SpSection::new("Player, mute & power LEDs")
+        let leds_card = SpSection::new(t("lighting-leds-card"))
             .child(
                 div()
                     .text_xs()
                     .text_color(color(theme.text_muted))
-                    .child("5-LED bar pattern beneath the touchpad"),
+                    .child(t("lighting-leds-desc")),
             )
             .child(led_rows)
             .child(SpDivider::horizontal())
@@ -650,7 +664,7 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("LED brightness"),
+                            .child(t("lighting-led-brightness")),
                     )
                     .child(led_br_seg),
             )
@@ -664,14 +678,14 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Mic mute LED"),
+                            .child(t("lighting-mic-mute-led")),
                     )
                     .child(mute_seg),
             )
             .child(SpDivider::horizontal())
             .child(
                 SpSettingRow::new(
-                    "Low-battery flash",
+                    t("lighting-low-batt-flash"),
                     SpSwitch::new("lp-lowbatt-sw", profile.low_battery_alert)
                         .emphasized(true)
                         .on_change({
@@ -686,7 +700,7 @@ impl DsMasterView {
                             }
                         }),
                 )
-                .description("Pulse red lightbar below threshold"),
+                .description(t("lighting-low-batt-flash-desc")),
             )
             .child(
                 div()
@@ -698,7 +712,7 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Alert threshold"),
+                            .child(t("lighting-alert-threshold")),
                     )
                     .child(bth_seg),
             )
@@ -712,7 +726,7 @@ impl DsMasterView {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme.text_secondary))
-                            .child("Idle dim timeout"),
+                            .child(t("lighting-idle-dim")),
                     )
                     .child(idle_seg),
             );
@@ -728,8 +742,8 @@ impl DsMasterView {
                     .justify_between()
                     .gap_4()
                     .child(page_header(
-                        "Lighting & player LEDs",
-                        "Customize lightbar color, animations, player bar indicators, and power-saving dimming",
+                        t("lighting-title"),
+                        t("lighting-subtitle"),
                         &theme,
                     ))
                     .child(self.render_raw_output_toggle(cx)),
